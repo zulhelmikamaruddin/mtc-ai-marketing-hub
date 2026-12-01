@@ -1,0 +1,30 @@
+-- ============================================================================
+-- MTC AI MARKETING HUB — PHASE 7 SUPABASE CRON SCHEDULE TEMPLATE
+-- DO NOT ACTIVATE LIVE PUBLISHING UNTIL OWNER COMPLETES STAGE 1 APPROVAL.
+-- Prerequisite: Enable `pg_cron` and `pg_net` extensions in Supabase Dashboard
+--               and deploy Edge Function `dispatch-due-posts`.
+-- ============================================================================
+
+-- 1. Safe Crash/Lease Recovery every 5 minutes (Zero external API calls; safe to enable in Beta)
+-- SELECT cron.schedule(
+--   'mtc-recover-expired-leases',
+--   '*/5 * * * *',
+--   $$ SELECT public.recover_expired_publish_leases(); $$
+-- );
+
+-- 2. Event-Driven Due Post Dispatch every 5 minutes (Requires deployed Edge Function & CRON_SECRET)
+-- Replace <PROJECT_REF> and <CRON_SECRET> only when activating Stage 1 Live Publishing:
+-- SELECT cron.schedule(
+--   'mtc-dispatch-due-posts',
+--   '*/5 * * * *',
+--   $$
+--   SELECT net.http_post(
+--     url := 'https://<PROJECT_REF>.supabase.co/functions/v1/dispatch-due-posts',
+--     headers := jsonb_build_object(
+--       'Content-Type', 'application/json',
+--       'x-cron-secret', '<CRON_SECRET>'
+--     ),
+--     body := '{}'::jsonb
+--   );
+--   $$
+-- );
