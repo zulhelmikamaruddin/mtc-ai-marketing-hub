@@ -83,27 +83,149 @@ export function SuperAdminApp() {
     paidAiAllowed: boolean;
     openIncidents: number;
   } | null>(null);
+  const [liveProviderStats, setLiveProviderStats] = useState<Array<{ id: string; name: string; status: string; accounts: number; expiring: number; rateLimit: string }>>([]);
+  const [loadingAdminData, setLoadingAdminData] = useState(true);
+  const [adminLoadError, setAdminLoadError] = useState<string | null>(null);
+  const [adminReloadTick, setAdminReloadTick] = useState(0);
 
-  // Sync persisted Emergency Global Pause, Telegram, Billing, Operations & Support state from Supabase on mount
+  // Phase 6.1: Hydrate ALL 13 Super Admin modules strictly from real Supabase APIs (ZERO prototype fallback)
   useEffect(() => {
     let active = true;
-    async function loadAdminPublishingState() {
+    async function loadAllAdminData() {
+      setLoadingAdminData(true);
+      setAdminLoadError(null);
+      const errors: string[] = [];
+
       try {
-        const res = await fetch('/api/admin/publishing');
-        if (res.ok && active) {
-          const json = await res.json();
-          if (json?.ok && typeof json.emergencyGlobalPause === 'boolean') {
-            setEmergencyGlobalPause(json.emergencyGlobalPause);
+        const [custRes, pubRes, tgRes, billRes, opsRes, supRes, healthRes] = await Promise.all([
+          fetch('/api/admin/customers'),
+          fetch('/api/admin/publishing'),
+          fetch('/api/admin/telegram'),
+          fetch('/api/admin/billing'),
+          fetch('/api/admin/operations'),
+          fetch('/api/admin/support'),
+          fetch('/api/admin/health'),
+        ]);
+        if (!active) return;
+
+        // 1. Customers, Subscriptions & Workspaces
+        if (custRes.ok) {
+          const cJson = await custRes.json();
+          if (cJson?.ok) {
+            const profiles: Record<string, unknown>[] = Array.isArray(cJson.customers) ? cJson.customers : [];
+            const subs: Record<string, unknown>[] = Array.isArray(cJson.subscriptions) ? cJson.subscriptions : [];
+            const wsList: Record<string, unknown>[] = Array.isArray(cJson.workspaces) ? cJson.workspaces : [];
+            const socials: Record<string, unknown>[] = Array.isArray(cJson.aggregates?.socialAccounts) ? cJson.aggregates.socialAccounts : [];
+            const brands: Record<string, unknown>[] = Array.isArray(cJson.aggregates?.brandProfiles) ? cJson.aggregates.brandProfiles : [];
+            const credits: Record<string, unknown>[] = Array.isArray(cJson.aggregates?.creditRows) ? cJson.aggregates.creditRows : [];
+            const jobs: Record<string, unknown>[] = Array.isArray(cJson.aggregates?.publishJobs) ? cJson.aggregates.publishJobs : [];
+
+            const ownerMap = new Map<string, string>();
+            const mappedCustomers: AdminCustomer[] = profiles.map((p) => {
+              const uid = String(p.id);
+              const name = String(p.full_name || p.email || p.customer_code || 'Pelanggan');
+              ownerMap.set(uid, name);
+              const sub = subs.find((s) => s.owner_id === uid);
+              const pv = (sub?.plan_versions as { plan_code?: PlanCode } | null) || null;
+              const planId: PlanCode = pv?.plan_code && pv.plan_code in PLAN_CATALOG ? pv.plan_code : 'starter';
+              const acctSt = String(p.account_status || 'active');
+              const subSt = String(sub?.status || 'trial');
+              const status: AdminCustomer['status'] =
+                acctSt === 'suspended'
+                  ? 'Suspended'
+                  : subSt === 'active'
+                    ? 'Aktif'
+                    : subSt === 'expired' || subSt === 'cancelled'
+                      ? 'Expired'
+                      : 'Trial';
+              const ownedWs = wsList.filter((w) => w.owner_id === uid);
+              const ownedWsIds = new Set(ownedWs.map((w) => String(w.id)));
+              const connectedSocials = socials.filter((s) => ownedWsIds.has(String(s.workspace_id)) && s.status !== 'disconnected').length;
+              const latestChat = credits.find((cr) => cr.owner_id === uid && cr.credit_type === 'chat');
+              return {
+                id: uid,
+                customerCode: String(p.customer_code || uid.slice(0, 8)),
+                subscriptionId: sub?.id ? String(sub.id) : undefined,
+                name,
+                email: String(p.email || ''),
+                registeredDate: p.created_at ? String(p.created_at).slice(0, 10) : 'N/A',
+                planId,
+                status,
+                subStartDate: sub?.current_period_start ? String(sub.current_period_start).slice(0, 10) : 'N/A',
+                subExpiryDate: sub?.current_period_end ? String(sub.current_period_end).slice(0, 10) : 'N/A',
+                connectedSocials,
+                workspacesCount: ownedWs.length,
+                contentUsed: 0,
+                imageUsed: 0,
+                creditsBalance: latestChat ? Number(latestChat.balance_after || 0) : 0,
+                history: [],
+              };
+            });
+            setCustomers(mappedCustomers);
+
+            const mappedWorkspaces: AdminWorkspace[] = wsList.map((w) => {
+              const wid = String(w.id);
+              const oid = String(w.owner_id);
+              const sub = subs.find((s) => s.owner_id === oid);
+              const pv = (sub?.plan_versions as { plan_code?: PlanCode } | null) || null;
+              const planId: PlanCode = pv?.plan_code && pv.plan_code in PLAN_CATALOG ? pv.plan_code : 'starter';
+              const bp = brands.find((b) => b.workspace_id === wid);
+              const units = bp ? Number(bp.completeness_units || 0) : 0;
+              const wsJobs = jobs.filter((j) => j.workspace_id === wid);
+              const failedCnt = wsJobs.filter((j) => j.state === 'failed' || j.state === 'unknown_outcome').length;
+              return {
+                id: wid,
+                workspaceCode: String(w.workspace_code || wid.slice(0, 8)),
+                name: String(w.name || 'Workspace'),
+                ownerName: ownerMap.get(oid) || oid.slice(0, 8),
+                customerId: oid,
+                industry: String(w.industry || 'Belum diisi'),
+                planId,
+                brandScope: planId === 'agency' ? 'Multi-Brand Agency' : 'Single-Brand Workspace',
+                lifecycleStatus: w.lifecycle_status === 'suspended' ? 'Digantung' : 'Aktif',
+                automationStatus: w.automation_status === 'paused' ? 'Dijeda' : w.automation_status === 'issue' ? 'Isu' : 'Aktif',
+                dailyGenEnabled: Boolean(w.daily_gen_enabled),
+                morningSchedule: `${String(w.morning_time_myt || '09:00')} MYT`,
+                eveningSchedule: `${String(w.evening_time_myt || '20:00')} MYT`,
+                failedTasksCount: failedCnt,
+                lastFailedTaskLabel: failedCnt > 0 ? `${failedCnt} tugas gagal dalam DB` : null,
+                brandCompletionPct: Math.round((units / 14) * 100),
+                resources: {
+                  contentUsed: 0,
+                  imageUsed: 0,
+                  socialsConnected: socials.filter((s) => s.workspace_id === wid && s.status !== 'disconnected').length,
+                  publishedPosts: wsJobs.filter((j) => j.state === 'published').length,
+                  pendingApprovals: 0,
+                  failedPublications: failedCnt,
+                },
+                logs: [],
+              };
+            });
+            setWorkspaces(mappedWorkspaces);
           }
+        } else {
+          errors.push(`Customers (${custRes.status})`);
         }
-      } catch {
-        // Keep local state if unauthenticated
-      }
-      try {
-        const tgRes = await fetch('/api/admin/telegram');
-        if (tgRes.ok && active) {
+
+        // 2. Publishing & Social API Provider Stats
+        if (pubRes.ok) {
+          const json = await pubRes.json();
+          if (json?.ok) {
+            if (typeof json.emergencyGlobalPause === 'boolean') {
+              setEmergencyGlobalPause(json.emergencyGlobalPause);
+            }
+            if (Array.isArray(json.providerStats)) {
+              setLiveProviderStats(json.providerStats);
+            }
+          }
+        } else {
+          errors.push(`Publishing (${pubRes.status})`);
+        }
+
+        // 3. Telegram PA Bots (always set exact DB array, [] if empty)
+        if (tgRes.ok) {
           const tgJson = await tgRes.json();
-          if (tgJson?.ok && Array.isArray(tgJson.bots) && tgJson.bots.length > 0) {
+          if (tgJson?.ok && Array.isArray(tgJson.bots)) {
             setTelegramBots(
               tgJson.bots.map((b: Record<string, unknown>) => ({
                 id: String(b.id),
@@ -116,18 +238,12 @@ export function SuperAdminApp() {
               }))
             );
           }
+        } else {
+          errors.push(`Telegram (${tgRes.status})`);
         }
-      } catch {
-        // Keep local preview bots if unauthenticated
-      }
-      try {
-        const [billRes, opsRes, supRes, healthRes] = await Promise.all([
-          fetch('/api/admin/billing'),
-          fetch('/api/admin/operations'),
-          fetch('/api/admin/support'),
-          fetch('/api/admin/health'),
-        ]);
-        if (healthRes.ok && active) {
+
+        // 4. Health
+        if (healthRes.ok) {
           const h = await healthRes.json();
           if (h?.ok) {
             setLiveHealth({
@@ -144,8 +260,12 @@ export function SuperAdminApp() {
               openIncidents: Number(h.security?.openIncidents || 0),
             });
           }
+        } else {
+          errors.push(`Health (${healthRes.status})`);
         }
-        if (billRes.ok && active) {
+
+        // 5. Revenue & Manual Billing
+        if (billRes.ok) {
           const b = await billRes.json();
           if (b?.ok && b.revenueAnalytics) {
             setLiveBilling({
@@ -157,26 +277,60 @@ export function SuperAdminApp() {
               manualPayments: Array.isArray(b.manualPayments) ? b.manualPayments : [],
             });
           }
+        } else {
+          errors.push(`Billing (${billRes.status})`);
         }
-        if (opsRes.ok && active) {
+
+        // 6. AI Usage & Cost, AI Roles, Audit Logs, Maintenance Mode
+        if (opsRes.ok) {
           const o = await opsRes.json();
-          if (o?.ok && o.aiCostAnalytics) {
-            setLiveAiCost({
-              totalTextRequests: o.aiCostAnalytics.usage.totalTextRequests,
-              totalImageCalls: o.aiCostAnalytics.usage.totalImageCalls,
-              estimatedAiCostMyr: o.aiCostAnalytics.costs.estimatedAiCostMyr,
-              actualAiCostLabel: o.aiCostAnalytics.costs.actualAiCostLabel,
-              infrastructureCostMyr: o.aiCostAnalytics.costs.infrastructureCostMyr,
-              contributionProfitMyr: o.aiCostAnalytics.margin.contributionProfitMyr,
-              contributionMarginPct: o.aiCostAnalytics.margin.contributionMarginPct,
-              alerts: o.aiCostAnalytics.budgetControls.alerts || [],
-            });
+          if (o?.ok) {
+            if (o.aiCostAnalytics) {
+              setLiveAiCost({
+                totalTextRequests: o.aiCostAnalytics.usage.totalTextRequests,
+                totalImageCalls: o.aiCostAnalytics.usage.totalImageCalls,
+                estimatedAiCostMyr: o.aiCostAnalytics.costs.estimatedAiCostMyr,
+                actualAiCostLabel: o.aiCostAnalytics.costs.actualAiCostLabel,
+                infrastructureCostMyr: o.aiCostAnalytics.costs.infrastructureCostMyr,
+                contributionProfitMyr: o.aiCostAnalytics.margin.contributionProfitMyr,
+                contributionMarginPct: o.aiCostAnalytics.margin.contributionMarginPct,
+                alerts: o.aiCostAnalytics.budgetControls.alerts || [],
+              });
+            }
+            if (Array.isArray(o.aiRoles)) {
+              setAiRoles(
+                o.aiRoles.map((r: Record<string, unknown>) => ({
+                  id: String(r.role_code),
+                  name: String(r.display_name),
+                  model: String(r.model_name),
+                  version: String(r.prompt_version),
+                  enabled: Boolean(r.is_enabled),
+                  locked: Boolean(r.is_locked),
+                  prompt: String(r.system_prompt || ''),
+                }))
+              );
+            }
+            if (Array.isArray(o.auditLogs)) {
+              setAuditLogs(
+                o.auditLogs.map((lg: Record<string, unknown>) => ({
+                  id: String(lg.id),
+                  time: lg.created_at ? new Date(String(lg.created_at)).toLocaleString('ms-MY') : '',
+                  actor: 'Super Admin',
+                  action: String(lg.action || ''),
+                  reason: String(lg.reason || ''),
+                }))
+              );
+            }
             if (typeof o.systemSettings?.maintenance_mode?.enabled === 'boolean') {
               setMaintenanceMode(o.systemSettings.maintenance_mode.enabled);
             }
           }
+        } else {
+          errors.push(`Operations (${opsRes.status})`);
         }
-        if (supRes.ok && active) {
+
+        // 7. Support Tickets & Announcements
+        if (supRes.ok) {
           const s = await supRes.json();
           if (s?.ok) {
             setLiveSupport({
@@ -184,16 +338,26 @@ export function SuperAdminApp() {
               announcements: Array.isArray(s.announcements) ? s.announcements : [],
             });
           }
+        } else {
+          errors.push(`Support (${supRes.status})`);
         }
-      } catch {
-        // Keep staging preview if unauthenticated
+
+        if (errors.length > 0) {
+          setAdminLoadError(`API Super Admin gagal dimuatkan: ${errors.join(', ')}`);
+        }
+      } catch (err) {
+        if (active) {
+          setAdminLoadError(err instanceof Error ? err.message : 'Gagal menyambung ke API Super Admin.');
+        }
+      } finally {
+        if (active) setLoadingAdminData(false);
       }
     }
-    loadAdminPublishingState();
+    loadAllAdminData();
     return () => {
       active = false;
     };
-  }, []);
+  }, [adminReloadTick]);
 
   // SINGLE SOURCE OF TRUTH METRICS (Fixes PRD V4.0 prototype total-vs-active discrepancy)
   const customerStats = useMemo(() => {
@@ -430,7 +594,7 @@ export function SuperAdminApp() {
 
   return (
     <AppShell
-      envBadge="SUPER ADMIN • PHASE 2"
+      envBadge="SUPER ADMIN • LIVE DB"
       statusRight="ALLOWLIST + AUDIT"
       subHeader={subHeader}
       toast={toast}
@@ -451,6 +615,19 @@ export function SuperAdminApp() {
       ]}
       modal={modal}
     >
+      {loadingAdminData && (
+        <div className="card" style={{ fontSize: 11, color: 'var(--cyan)', marginBottom: 10 }}>
+          ⏳ Memuatkan data sebenar 13 modul Super Admin daripada Supabase...
+        </div>
+      )}
+      {adminLoadError && (
+        <div className="card row-between" style={{ fontSize: 11, borderColor: 'rgba(255,66,108,0.45)', color: '#FDA4AF', marginBottom: 10 }}>
+          <span>⚠️ {adminLoadError}</span>
+          <button type="button" className="btn-ghost" style={{ width: 'auto', padding: '4px 10px', fontSize: 10 }} onClick={() => setAdminReloadTick((t) => t + 1)}>
+            Cuba Semula
+          </button>
+        </div>
+      )}
       {/* ======================= 1. DASHBOARD ======================= */}
       {activeTab === 'dashboard' && (
         <div className="stack-md">
@@ -460,7 +637,7 @@ export function SuperAdminApp() {
               <div>
                 <div style={{ fontSize: 15, fontWeight: 900 }}>MTC Super Admin</div>
                 <div style={{ fontSize: 10, color: 'var(--mint-soft)', fontWeight: 700 }}>
-                  Pusat Kawalan SaaS • Fasa 1 Staging
+                  Pusat Kawalan SaaS • Data Sebenar Supabase
                 </div>
               </div>
             </div>
@@ -1076,15 +1253,10 @@ export function SuperAdminApp() {
               </div>
             ))
           ) : (
-            init.transactions.map((tx) => (
-              <div key={tx.id} className="card row-between">
-                <div>
-                  <div style={{ fontSize: 11, fontWeight: 800 }}>{tx.custName} ({tx.id})</div>
-                  <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{tx.plan} • {tx.date}</div>
-                </div>
-                <strong style={{ color: 'var(--mint)' }}>RM {tx.amount}</strong>
-              </div>
-            ))
+            <EmptyState
+              title="Tiada Rekod Pembayaran Manual"
+              description="Belum ada serahan pembayaran manual dalam jadual manual_payment_submissions Supabase."
+            />
           )}
         </div>
       )}
@@ -1144,15 +1316,21 @@ export function SuperAdminApp() {
 
       {activeTab === 'more' && moreSub === 'socialapi' && (
         <div className="stack-md">
-          {init.socialApis.map((api) => (
-            <div key={api.id} className="card row-between">
-              <div>
-                <strong style={{ fontSize: 12 }}>{api.name}</strong>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Rate Limit: {api.rateLimit}</div>
+          {liveProviderStats.length === 0 ? (
+            <EmptyState title="Tiada Data API Sosial" description="Tiada akaun sosial disambungkan dalam Supabase buat masa ini." />
+          ) : (
+            liveProviderStats.map((api) => (
+              <div key={api.id} className="card row-between">
+                <div>
+                  <strong style={{ fontSize: 12 }}>{api.name}</strong>
+                  <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                    Akaun Aktif: {api.accounts} • Tamat/Revoked: {api.expiring} • Rate Limit: {api.rateLimit}
+                  </div>
+                </div>
+                <span className="badge-amber">{api.status}</span>
               </div>
-              <span className="badge-amber">{api.status}</span>
-            </div>
-          ))}
+            ))
+          )}
         </div>
       )}
 
@@ -1214,7 +1392,13 @@ export function SuperAdminApp() {
           <div className="card" style={{ fontSize: 10, color: '#BAE6FD', background: 'rgba(34,211,238,0.1)', borderColor: 'rgba(34,211,238,0.35)' }}>
             ℹ️ Sasaran lalai 100 pelanggan/bot ialah tetapan peruntukan dalaman (bukan had API Telegram). Token bot tidak pernah dipaparkan.
           </div>
-          {telegramBots.map((b) => (
+          {telegramBots.length === 0 ? (
+            <EmptyState
+              title="Tiada Bot Telegram PA Didaftarkan"
+              description="Tiada bot dalam jadual telegram_pa_bots Supabase. Daftar bot rasmi (@BotFather) apabila sedia."
+            />
+          ) : (
+            telegramBots.map((b) => (
             <div key={b.id} className="card stack-xs">
               <div className="row-between">
                 <strong style={{ fontSize: 12 }}>{b.username}</strong>
@@ -1225,41 +1409,72 @@ export function SuperAdminApp() {
                 <button
                   type="button"
                   className="btn-ghost"
-                  onClick={() =>
+                  onClick={async () => {
+                    const nextStatus = b.status === 'Aktif' ? 'paused' : 'active';
+                    const r = await fetch('/api/admin/telegram', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        action: 'set_bot_status',
+                        botId: b.id,
+                        status: nextStatus,
+                        reason: `Status bot ditukar ke ${nextStatus} oleh Super Admin`,
+                      }),
+                    });
+                    if (!r.ok) {
+                      notify('Gagal mengemas kini status bot dalam Supabase.', 'error');
+                      return;
+                    }
                     setTelegramBots((prev) =>
-                      prev.map((x) => (x.id === b.id ? { ...x, status: x.status === 'Aktif' ? 'Dijeda' : 'Aktif' } : x))
-                    )
-                  }
+                      prev.map((x) => (x.id === b.id ? { ...x, status: nextStatus === 'active' ? 'Aktif' : 'Dijeda' } : x))
+                    );
+                    notify(`Status bot ${b.username} dikemas kini dalam Supabase.`);
+                  }}
                 >
                   {b.status === 'Aktif' ? 'Pause' : 'Resume'}
                 </button>
               </div>
             </div>
-          ))}
+          ))
+          )}
         </div>
       )}
 
       {activeTab === 'more' && moreSub === 'support' && (
         <div className="stack-md">
-          {init.announcements.map((a) => (
-            <div key={a.id} className="card row-between">
-              <div>
-                <strong style={{ fontSize: 12 }}>{a.title}</strong>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{a.target} • {a.date}</div>
-              </div>
-              <span className="badge-violet">Aktif</span>
-            </div>
-          ))}
-          {init.tickets.map((t) => (
-            <div key={t.id} className="card stack-xs">
-              <div className="row-between">
-                <span style={{ fontSize: 10, fontFamily: 'monospace', color: 'var(--cyan)' }}>{t.id} • {t.priority}</span>
-                <span className="badge-amber">{t.status}</span>
-              </div>
-              <strong style={{ fontSize: 12 }}>{t.subject}</strong>
-              <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Oleh: {t.custName}</span>
-            </div>
-          ))}
+          <div className="card stack-xs">
+            <strong style={{ fontSize: 12 }}>Pengumuman Sistem ({liveSupport?.announcements.length ?? 0})</strong>
+            {!liveSupport || liveSupport.announcements.length === 0 ? (
+              <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Tiada pengumuman aktif dalam Supabase.</div>
+            ) : (
+              liveSupport.announcements.map((a) => (
+                <div key={a.id} className="row-between" style={{ borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: 6 }}>
+                  <div>
+                    <strong style={{ fontSize: 11 }}>{a.title}</strong>
+                    <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Pelan: {a.target_plan} • {a.announcement_type}</div>
+                  </div>
+                  <span className={a.is_active ? 'badge-violet' : 'badge-opt'}>{a.is_active ? 'Aktif' : 'Tamat'}</span>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="card stack-xs">
+            <strong style={{ fontSize: 12 }}>Tiket Sokongan Pelanggan ({liveSupport?.tickets.length ?? 0})</strong>
+            {!liveSupport || liveSupport.tickets.length === 0 ? (
+              <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Tiada tiket sokongan dalam Supabase.</div>
+            ) : (
+              liveSupport.tickets.map((t) => (
+                <div key={t.id} className="stack-xs" style={{ borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: 8 }}>
+                  <div className="row-between">
+                    <span style={{ fontSize: 10, fontFamily: 'monospace', color: 'var(--cyan)' }}>{t.ticket_code} • {t.priority}</span>
+                    <span className="badge-amber">{t.status}</span>
+                  </div>
+                  <strong style={{ fontSize: 12 }}>{t.subject}</strong>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       )}
 

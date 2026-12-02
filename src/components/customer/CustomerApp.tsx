@@ -79,14 +79,17 @@ export function CustomerApp() {
   const [analyticsPeriod, setAnalyticsPeriod] = useState<'Today' | '7 Days' | '30 Days'>('Today');
   const [analyticsPlatform, setAnalyticsPlatform] = useState<'all' | PlatformMeta['id']>('all');
   const [telegramTab, setTelegramTab] = useState<'chat' | 'connect' | 'persona'>('chat');
-  const [telegramConnected, setTelegramConnected] = useState(true);
+  const [telegramConnected, setTelegramConnected] = useState(false);
   const [telegramMessages, setTelegramMessages] = useState(initial.telegramMessages);
   const [tgInput, setTgInput] = useState('');
   const [paConfig, setPaConfig] = useState(initial.paConfig);
 
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'warning' | 'error' } | null>(null);
   const [modalContent, setModalContent] = useState<React.ReactNode | null>(null);
-  const [brandDbSource, setBrandDbSource] = useState<'supabase_live' | 'staging_demo'>('staging_demo');
+  const [brandDbSource, setBrandDbSource] = useState<'supabase_live' | 'loading'>('loading');
+  const [loadingLiveData, setLoadingLiveData] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [savingBrand, setSavingBrand] = useState(false);
   const [generatingContent, setGeneratingContent] = useState(false);
   const [lastGenerationSource, setLastGenerationSource] = useState<'gemini_live' | 'mock_adapter' | null>(null);
@@ -115,31 +118,135 @@ export function CustomerApp() {
   const [ticketSubject, setTicketSubject] = useState('');
   const [ticketMessage, setTicketMessage] = useState('');
 
-  // Load real Brand Intelligence Profile, Publishing, Billing, Analytics & Support from Supabase on mount
+  // Phase 6.1: Hydrate ALL Customer PWA data strictly from real Supabase APIs (ZERO prototype fallback)
   useEffect(() => {
     let active = true;
-    async function loadLiveBrand() {
-      try {
-        const res = await fetch('/api/brand-profile');
-        if (!res.ok || !active) return;
-        const json = await res.json();
-        if (json?.ok && json.profile) {
-          setBrands((prev) => [json.profile, ...prev.slice(1)]);
-          if (json.planCode && json.planCode in PLAN_CATALOG) {
-            setCurrentPlanId(json.planCode);
-          }
-          setBrandDbSource('supabase_live');
-        }
-      } catch {
-        // Stay on staging_demo fallback if unauthenticated
-      }
+    async function loadAllCustomerData() {
+      setLoadingLiveData(true);
+      setLoadError(null);
+      const errors: string[] = [];
 
-      // Load real publish_jobs from Supabase when authenticated
       try {
-        const jobsRes = await fetch('/api/publishing/jobs');
-        if (jobsRes.ok && active) {
+        const [brandRes, socialRes, appRes, jobsRes, billRes, anaRes, tgRes, supRes] = await Promise.all([
+          fetch('/api/brand-profile'),
+          fetch('/api/social-accounts'),
+          fetch('/api/approvals'),
+          fetch('/api/publishing/jobs'),
+          fetch('/api/billing/subscription'),
+          fetch('/api/analytics/marketing?period=weekly'),
+          fetch('/api/telegram/link'),
+          fetch('/api/support'),
+        ]);
+        if (!active) return;
+
+        // 1. Brand Intelligence Profile (starts blank 0/14 for new customer)
+        if (brandRes.ok) {
+          const json = await brandRes.json();
+          if (json?.ok && json.profile) {
+            setBrands([json.profile]);
+            if (json.planCode && json.planCode in PLAN_CATALOG) {
+              setCurrentPlanId(json.planCode);
+            }
+            setBrandDbSource('supabase_live');
+          }
+        } else {
+          errors.push(`Brand Profile (${brandRes.status})`);
+        }
+
+        // 2. Connected Social Accounts (exact DB list, [] when empty)
+        if (socialRes.ok) {
+          const sJson = await socialRes.json();
+          if (sJson?.ok && Array.isArray(sJson.accounts)) {
+            setSocialAccounts(
+              sJson.accounts.map((a: Record<string, unknown>) => {
+                const prov = String(a.provider || 'facebook_page');
+                const platform: PlatformMeta['id'] = prov.startsWith('threads')
+                  ? 'threads'
+                  : prov.startsWith('instagram')
+                    ? 'instagram'
+                    : prov.startsWith('tiktok')
+                      ? 'tiktok'
+                      : prov.startsWith('telegram')
+                        ? 'telegram'
+                        : 'facebook';
+                const eff = String(a.effectiveStatus || a.status || 'connected');
+                return {
+                  id: String(a.id),
+                  platform,
+                  handle: String(a.display_name || a.external_account_id || 'Akaun Sosial'),
+                  type: prov,
+                  owner: 'Workspace Owner',
+                  status:
+                    eff === 'disconnected'
+                      ? 'Disconnected'
+                      : eff === 'revoked'
+                        ? 'Reconnect Required'
+                        : eff === 'expiring'
+                          ? 'Expiring Soon'
+                          : 'Connected',
+                  enabled: eff !== 'disconnected',
+                  expiryDays: a.token_expires_at
+                    ? Math.max(0, Math.ceil((new Date(String(a.token_expires_at)).getTime() - Date.now()) / 86400000))
+                    : 0,
+                };
+              })
+            );
+          }
+        } else {
+          errors.push(`Social Accounts (${socialRes.status})`);
+        }
+
+        // 3. Master Contents, Revisions & Approvals (exact DB list, [] when empty)
+        if (appRes.ok) {
+          const aJson = await appRes.json();
+          if (aJson?.ok && Array.isArray(aJson.masters)) {
+            const revs = Array.isArray(aJson.revisions) ? aJson.revisions : [];
+            setContentItems(
+              aJson.masters.map((m: Record<string, unknown>) => {
+                const mRevs = revs.filter((r: Record<string, unknown>) => r.master_content_id === m.id);
+                const capMap: Record<PlatformMeta['id'], string> = {
+                  facebook: '',
+                  threads: '',
+                  instagram: '',
+                  tiktok: '',
+                  telegram: '',
+                };
+                for (const r of mRevs) {
+                  const plat = String(r.platform || 'facebook') as PlatformMeta['id'];
+                  if (plat in capMap && !capMap[plat]) {
+                    capMap[plat] = String(r.caption || '');
+                  }
+                }
+                const st = String(m.status || 'in_review');
+                const schedDate = m.scheduled_date ? new Date(String(m.scheduled_date)).getDate() : initial.dates.todayDay;
+                return {
+                  id: String(m.id),
+                  revisionId: mRevs[0]?.id ? String(mRevs[0].id) : undefined,
+                  slotLabel: `${m.slot_type === 'evening' ? 'Malam' : 'Pagi'} (${String(m.scheduled_time_myt || '09:00')})`,
+                  time: String(m.scheduled_time_myt || '09:00'),
+                  date: schedDate,
+                  topic: String(m.topic || ''),
+                  title: String(m.topic || 'Kandungan'),
+                  subtitle: String(m.hook || ''),
+                  visualTheme: 'strategy',
+                  status: st === 'approved' ? 'approved' : st === 'rejected' ? 'rejected' : 'pending',
+                  publishState: 'Scheduled',
+                  platforms: (mRevs.length ? Array.from(new Set(mRevs.map((r: Record<string, unknown>) => String(r.platform)))) : ['facebook']) as PlatformMeta['id'][],
+                  accountIds: [],
+                  staff: 'AI Staff Engine',
+                  captions: capMap,
+                };
+              })
+            );
+          }
+        } else {
+          errors.push(`Approvals (${appRes.status})`);
+        }
+
+        // 4. Publish Jobs (exact DB list, [] when empty)
+        if (jobsRes.ok) {
           const jobsJson = await jobsRes.json();
-          if (jobsJson?.ok && Array.isArray(jobsJson.jobs) && jobsJson.jobs.length > 0) {
+          if (jobsJson?.ok && Array.isArray(jobsJson.jobs)) {
             setPublishJobs(
               jobsJson.jobs.map((j: Record<string, unknown>) => ({
                 id: String(j.id),
@@ -161,24 +268,38 @@ export function CustomerApp() {
               }))
             );
           }
+        } else {
+          errors.push(`Publishing Jobs (${jobsRes.status})`);
         }
-      } catch {
-        // Keep staging preview jobs if unauthenticated
-      }
 
-      // Load Phase 5 real subscription, analytics & support data
-      try {
-        const [billRes, anaRes, supRes] = await Promise.all([
-          fetch('/api/billing/subscription'),
-          fetch('/api/analytics/marketing?period=weekly'),
-          fetch('/api/support'),
-        ]);
-        if (billRes.ok && active) {
+        // 5. Subscription, Credits & Payment History
+        if (billRes.ok) {
           const b = await billRes.json();
           if (b?.ok) {
-            if (b.subscription?.planCode && b.subscription.planCode in PLAN_CATALOG) {
-              setCurrentPlanId(b.subscription.planCode);
-              setSelectedPayPlan(b.subscription.planCode);
+            const pCode: PlanCode =
+              b.subscription?.planCode && b.subscription.planCode in PLAN_CATALOG
+                ? b.subscription.planCode
+                : 'starter';
+            setCurrentPlanId(pCode);
+            setSelectedPayPlan(pCode);
+            const lim = PLAN_CATALOG[pCode];
+            const rem = b.usage?.remainingCredits || { content: 0, image: 0, chat: 0 };
+            setUsage({
+              masterContentUsed: Math.max(0, lim.contentLimit - Number(rem.content || 0)),
+              masterImageUsed: Math.max(0, lim.imageLimit - Number(rem.image || 0)),
+              chatCreditsUsed: Math.max(0, lim.chatCreditsLimit - Number(rem.chat || 0)),
+            });
+            if (Array.isArray(b.usageHistory)) {
+              setCreditLedger(
+                b.usageHistory.map((row: Record<string, unknown>) => ({
+                  id: String(row.id),
+                  time: row.created_at ? new Date(String(row.created_at)).toLocaleString('ms-MY') : '',
+                  action: `${String(row.credit_type || '')}: ${String(row.reason || row.entry_type || '')}`,
+                  delta: Number(row.delta || 0),
+                  balance: Number(row.balance_after || 0),
+                  type: Number(row.delta || 0) < 0 ? 'debit' : Number(row.delta || 0) > 0 ? 'topup' : 'free',
+                }))
+              );
             }
             setLiveBilling({
               status: b.subscription?.status || 'trial',
@@ -187,8 +308,12 @@ export function CustomerApp() {
               paymentHistory: Array.isArray(b.paymentHistory) ? b.paymentHistory : [],
             });
           }
+        } else {
+          errors.push(`Billing (${billRes.status})`);
         }
-        if (anaRes.ok && active) {
+
+        // 6. Marketing Analytics (actual snapshots or N/A)
+        if (anaRes.ok) {
           const a = await anaRes.json();
           if (a?.ok && a.analytics) {
             setLiveAnalytics({
@@ -203,23 +328,53 @@ export function CustomerApp() {
               strategistRecommendation: a.analytics.aiStaffContext.strategistRecommendation,
             });
           }
+        } else {
+          errors.push(`Analytics (${anaRes.status})`);
         }
-        if (supRes.ok && active) {
+
+        // 7. Telegram PA Link & Persona
+        if (tgRes.ok) {
+          const tg = await tgRes.json();
+          if (tg?.ok) {
+            setTelegramConnected(Boolean(tg.link && tg.link.status === 'linked'));
+            if (tg.preferences) {
+              setPaConfig({
+                name: String(tg.preferences.nickname || 'AI Marketing PA'),
+                language: String(tg.preferences.language || 'Bahasa Melayu (Santai Profesional)'),
+                personality: String(tg.preferences.personality || 'Proaktif & Ringkas'),
+                greeting: String(tg.preferences.greeting || 'Selamat pagi Boss! 👋'),
+              });
+            }
+          }
+        }
+
+        // 8. Support Tickets & Announcements
+        if (supRes.ok) {
           const s = await supRes.json();
           if (s?.ok) {
             setSupportTickets(Array.isArray(s.tickets) ? s.tickets : []);
             setAnnouncements(Array.isArray(s.announcements) ? s.announcements : []);
           }
+        } else {
+          errors.push(`Support (${supRes.status})`);
         }
-      } catch {
-        // Unauthenticated fallback
+
+        if (errors.length > 0) {
+          setLoadError(`Sebahagian API gagal dimuatkan: ${errors.join(', ')}`);
+        }
+      } catch (err) {
+        if (active) {
+          setLoadError(err instanceof Error ? err.message : 'Gagal menyambung ke pelayan Supabase.');
+        }
+      } finally {
+        if (active) setLoadingLiveData(false);
       }
     }
-    loadLiveBrand();
+    loadAllCustomerData();
     return () => {
       active = false;
     };
-  }, []);
+  }, [reloadTick, initial.dates.todayDay]);
 
   const plan = PLAN_CATALOG[currentPlanId];
   const activeBrand = brands[activeBrandIndex] || brands[0];
@@ -372,7 +527,9 @@ export function CustomerApp() {
       setAutoPostingActive(true);
       botReply.text = '▶️ Auto Posting disambung semula.';
     } else if (lower === '/report') {
-      botReply.text = '📈 Laporan Harian (DEMO): Views 24,800 • Engagement 1,240 • Kadar Terbit 96.4%.';
+      botReply.text = liveAnalytics
+        ? `📈 Laporan Harian (Live DB): Reach ${liveAnalytics.reach ?? 'N/A'} • Engagement ${liveAnalytics.engagement ?? 'N/A'} • Terbit/Gagal: ${liveAnalytics.publishedPosts}/${liveAnalytics.failedPosts}.`
+        : '📈 Laporan Harian: Tiada metrik langsung tersedia (N/A).';
     } else {
       if (remainingCredits <= 0) {
         botReply.text = '⚠️ Baki AI Chat Credits habis (0). Perintah /today, /usage, /report & /pause kekal percuma.';
@@ -428,7 +585,7 @@ export function CustomerApp() {
 
   return (
     <AppShell
-      envBadge="CUSTOMER PWA • STAGING DEMO"
+      envBadge={brandDbSource === 'supabase_live' ? 'CUSTOMER PWA • LIVE DB' : 'CUSTOMER PWA'}
       statusRight="NO LIVE PUBLISH"
       subHeader={subHeader}
       toast={toast}
@@ -447,6 +604,19 @@ export function CustomerApp() {
       ]}
       modal={modalContent}
     >
+      {loadingLiveData && (
+        <div className="card" style={{ fontSize: 11, color: 'var(--cyan)', marginBottom: 10 }}>
+          ⏳ Memuatkan data sebenar akaun anda daripada Supabase...
+        </div>
+      )}
+      {loadError && (
+        <div className="card row-between" style={{ fontSize: 11, borderColor: 'rgba(255,66,108,0.45)', color: '#FDA4AF', marginBottom: 10 }}>
+          <span>⚠️ {loadError}</span>
+          <button type="button" className="btn-ghost" style={{ width: 'auto', padding: '4px 10px', fontSize: 10 }} onClick={() => setReloadTick((t) => t + 1)}>
+            Cuba Semula
+          </button>
+        </div>
+      )}
       {/* ======================= 1. HOME TAB ======================= */}
       {activeTab === 'home' && (
         <div className="stack-md">
@@ -933,11 +1103,22 @@ export function CustomerApp() {
                           type="button"
                           className="btn-ghost"
                           style={{ color: 'var(--danger-soft)', borderColor: 'rgba(255,66,108,0.4)' }}
-                          onClick={() => {
+                          onClick={async () => {
+                            if (item.revisionId) {
+                              const r = await fetch('/api/approvals', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ revisionId: item.revisionId, decision: 'rejected', reason: 'Ditolak oleh pemilik workspace.' }),
+                              });
+                              if (!r.ok) {
+                                notify('Gagal menyimpan penolakan ke Supabase.', 'error');
+                                return;
+                              }
+                            }
                             setContentItems((prev) =>
                               prev.map((c) => (c.id === item.id ? { ...c, status: 'rejected' } : c))
                             );
-                            notify('Kandungan ditolak dan disekat daripada penerbitan.', 'warning');
+                            notify('Kandungan ditolak dan disimpan dalam Supabase.', 'warning');
                           }}
                         >
                           ✕ Reject
@@ -946,11 +1127,22 @@ export function CustomerApp() {
                           type="button"
                           className="btn-primary-mint"
                           style={{ padding: 8 }}
-                          onClick={() => {
+                          onClick={async () => {
+                            if (item.revisionId) {
+                              const r = await fetch('/api/approvals', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ revisionId: item.revisionId, decision: 'approved', reason: 'Diluluskan oleh pemilik workspace.' }),
+                              });
+                              if (!r.ok) {
+                                notify('Gagal menyimpan kelulusan ke Supabase.', 'error');
+                                return;
+                              }
+                            }
                             setContentItems((prev) =>
                               prev.map((c) => (c.id === item.id ? { ...c, status: 'approved' } : c))
                             );
-                            notify('Diluluskan oleh Workspace Owner (Staging — tiada siaran langsung).');
+                            notify('Kelulusan disimpan dalam Supabase (tiada siaran langsung aktif).');
                           }}
                         >
                           ✓ Approve
@@ -1199,33 +1391,33 @@ export function CustomerApp() {
             <div className="card">
               <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Views / Reach</div>
               <div style={{ fontSize: 17, fontWeight: 900, marginTop: 3 }}>
-                {liveAnalytics
-                  ? (liveAnalytics.reach ?? liveAnalytics.views ?? 'N/A')
-                  : analyticsPlatform === 'telegram' ? 'N/A' : analyticsPeriod === 'Today' ? '24,800' : analyticsPeriod === '7 Days' ? '144,600' : '612,340'}
+                {liveAnalytics ? (liveAnalytics.reach ?? liveAnalytics.views ?? 'N/A') : 'N/A'}
               </div>
-              <div style={{ fontSize: 9, color: liveAnalytics ? '#FCD34D' : analyticsPlatform === 'telegram' ? '#FCD34D' : 'var(--mint)' }}>
-                {liveAnalytics ? (liveAnalytics.reach !== null ? 'ACTUAL' : 'N/A (API Belum Aktif)') : analyticsPlatform === 'telegram' ? 'Telegram API tiada reach' : 'SIMULATED'}
+              <div style={{ fontSize: 9, color: '#FCD34D' }}>
+                {liveAnalytics?.reach !== null && liveAnalytics?.reach !== undefined ? 'ACTUAL DB' : 'N/A (API Belum Aktif)'}
               </div>
             </div>
             <div className="card">
               <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Engagement</div>
               <div style={{ fontSize: 17, fontWeight: 900, marginTop: 3 }}>
-                {liveAnalytics ? (liveAnalytics.engagement ?? 'N/A') : analyticsPeriod === 'Today' ? '1,240' : analyticsPeriod === '7 Days' ? '8,490' : '45,892'}
+                {liveAnalytics ? (liveAnalytics.engagement ?? 'N/A') : 'N/A'}
               </div>
-              <div style={{ fontSize: 9, color: 'var(--mint)' }}>{liveAnalytics ? (liveAnalytics.engagement !== null ? 'ACTUAL' : 'N/A') : 'SIMULATED'}</div>
+              <div style={{ fontSize: 9, color: 'var(--mint)' }}>
+                {liveAnalytics?.engagement !== null && liveAnalytics?.engagement !== undefined ? 'ACTUAL DB' : 'N/A'}
+              </div>
             </div>
             <div className="card">
               <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Followers Growth</div>
               <div style={{ fontSize: 17, fontWeight: 900, marginTop: 3 }}>
-                {liveAnalytics ? (liveAnalytics.followers ?? 'N/A') : analyticsPeriod === 'Today' ? '+86' : analyticsPeriod === '7 Days' ? '+540' : '+3,784'}
+                {liveAnalytics ? (liveAnalytics.followers ?? 'N/A') : 'N/A'}
               </div>
             </div>
             <div className="card">
               <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Published / Failed</div>
               <div style={{ fontSize: 17, fontWeight: 900, color: 'var(--mint-soft)', marginTop: 3 }}>
-                {liveAnalytics ? `${liveAnalytics.publishedPosts} / ${liveAnalytics.failedPosts}` : '96.4%'}
+                {liveAnalytics ? `${liveAnalytics.publishedPosts} / ${liveAnalytics.failedPosts}` : '0 / 0'}
               </div>
-              <div style={{ fontSize: 9, color: 'var(--text-muted)' }}>{liveAnalytics ? 'ACTUAL DB' : 'SIMULATED'}</div>
+              <div style={{ fontSize: 9, color: 'var(--text-muted)' }}>ACTUAL DB</div>
             </div>
           </div>
 

@@ -52,29 +52,49 @@ export async function GET() {
 
   const { supabase } = admin;
 
-  const [{ data: profiles }, { data: subscriptions }, { data: workspaces }, { data: planVersions }] =
-    await Promise.all([
-      supabase
-        .from('profiles')
-        .select('id, customer_code, full_name, email, account_status, last_active_at, created_at')
-        .order('created_at', { ascending: false })
-        .limit(100),
-      supabase
-        .from('subscriptions')
-        .select('id, owner_id, status, current_period_start, current_period_end, plan_version_id, plan_versions(plan_code, version, display_name, price_myr)')
-        .order('updated_at', { ascending: false })
-        .limit(100),
-      supabase
-        .from('workspaces')
-        .select('id, workspace_code, owner_id, name, industry, lifecycle_status, automation_status, daily_gen_enabled, last_activity_at, created_at')
-        .order('created_at', { ascending: false })
-        .limit(150),
-      supabase
-        .from('plan_versions')
-        .select('*')
-        .order('plan_code', { ascending: true })
-        .order('version', { ascending: false }),
-    ]);
+  const [
+    { data: profiles },
+    { data: subscriptions },
+    { data: workspaces },
+    { data: planVersions },
+    { data: socialAccounts },
+    { data: brandProfiles },
+    { data: creditRows },
+    { data: publishJobs },
+  ] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select('id, customer_code, full_name, email, account_status, last_active_at, created_at')
+      .order('created_at', { ascending: false })
+      .limit(100),
+    supabase
+      .from('subscriptions')
+      .select('id, owner_id, status, current_period_start, current_period_end, plan_version_id, plan_versions(plan_code, version, display_name, price_myr)')
+      .order('updated_at', { ascending: false })
+      .limit(100),
+    supabase
+      .from('workspaces')
+      .select('id, workspace_code, owner_id, name, industry, lifecycle_status, automation_status, daily_gen_enabled, morning_time_myt, evening_time_myt, last_activity_at, created_at')
+      .order('created_at', { ascending: false })
+      .limit(150),
+    supabase
+      .from('plan_versions')
+      .select('*')
+      .order('plan_code', { ascending: true })
+      .order('version', { ascending: false }),
+    supabase.from('social_accounts').select('id, workspace_id, status').limit(500),
+    supabase
+      .from('brand_profile_versions')
+      .select('workspace_id, completeness_units')
+      .eq('is_current', true)
+      .limit(200),
+    supabase
+      .from('credit_ledger')
+      .select('owner_id, credit_type, balance_after, created_at')
+      .order('created_at', { ascending: false })
+      .limit(500),
+    supabase.from('publish_jobs').select('id, workspace_id, state').limit(500),
+  ]);
 
   return NextResponse.json({
     ok: true,
@@ -83,6 +103,12 @@ export async function GET() {
     subscriptions: subscriptions || [],
     workspaces: workspaces || [],
     planVersions: planVersions || [],
+    aggregates: {
+      socialAccounts: socialAccounts || [],
+      brandProfiles: brandProfiles || [],
+      creditRows: creditRows || [],
+      publishJobs: publishJobs || [],
+    },
   });
 }
 

@@ -51,12 +51,33 @@ export async function GET() {
     unknownOutcome: list.filter((j) => j.state === 'unknown_outcome').length,
   };
 
+  const accList = accounts || [];
+  const providerList = [
+    { id: 'facebook_page', name: 'Facebook Page API', status: 'Mock Adapter (Fasa 7)' },
+    { id: 'threads', name: 'Threads Publishing API', status: 'Mock Adapter (Fasa 7)' },
+    { id: 'instagram_pro', name: 'Instagram Professional API', status: 'Mock Adapter (Fasa 7)' },
+    { id: 'tiktok', name: 'TikTok Business API', status: 'Menunggu Semakan' },
+    { id: 'telegram_channel', name: 'Telegram Bot Channel API', status: 'Mock Adapter (Fasa 7)' },
+  ];
+  const providerStats = providerList.map((p) => {
+    const matched = accList.filter((a) => a.provider === p.id);
+    return {
+      id: p.id,
+      name: p.name,
+      status: p.status,
+      accounts: matched.filter((a) => a.status !== 'disconnected').length,
+      expiring: matched.filter((a) => a.status === 'expiring' || a.status === 'revoked').length,
+      rateLimit: 'N/A (Mod Mock)',
+    };
+  });
+
   return NextResponse.json({
     ok: true,
     emergencyGlobalPause: Boolean((pauseRow?.value as { enabled?: boolean } | null)?.enabled),
     queueSummary,
     failedJobs: list.filter((j) => j.state === 'failed' || j.state === 'unknown_outcome'),
-    socialAccountsCount: (accounts || []).length,
+    socialAccountsCount: accList.length,
+    providerStats,
     errorLogs: errorLogs || [],
   });
 }
