@@ -117,6 +117,17 @@ export function CustomerApp() {
   const [announcements, setAnnouncements] = useState<Array<{ id: string; title: string; body: string; announcement_type: string }>>([]);
   const [ticketSubject, setTicketSubject] = useState('');
   const [ticketMessage, setTicketMessage] = useState('');
+  const [showProductForm, setShowProductForm] = useState(false);
+  const [editingProductId, setEditingProductId] = useState<string | null>(null);
+  const [productDraft, setProductDraft] = useState({
+    name: '',
+    category: '',
+    description: '',
+    price: '',
+    usp: '',
+    url: '',
+    imageUrl: '',
+  });
 
   // Phase 6.1: Hydrate ALL Customer PWA data strictly from real Supabase APIs (ZERO prototype fallback)
   useEffect(() => {
@@ -302,7 +313,7 @@ export function CustomerApp() {
               );
             }
             setLiveBilling({
-              status: b.subscription?.status || 'trial',
+              status: b.subscription?.status || 'inactive',
               periodEnd: b.subscription?.currentPeriodEnd || null,
               instructions: b.paymentInstructions || null,
               paymentHistory: Array.isArray(b.paymentHistory) ? b.paymentHistory : [],
@@ -377,13 +388,14 @@ export function CustomerApp() {
   }, [reloadTick, initial.dates.todayDay]);
 
   const plan = PLAN_CATALOG[currentPlanId];
+  const hasActiveSubscription = liveBilling?.status === 'active' || liveBilling?.status === 'trial';
   const activeBrand = brands[activeBrandIndex] || brands[0];
   const brandCompleteness = useMemo(() => calculateBrandCompleteness(activeBrand), [activeBrand]);
   const connectedCount = socialAccounts.filter((a) => a.status !== 'Disconnected').length;
-  const activeStaffCount = aiStaff.filter(
-    (s) => s.active && isAiRoleEntitled(currentPlanId, s.id)
-  ).length;
-  const remainingCredits = Math.max(0, plan.chatCreditsLimit - usage.chatCreditsUsed);
+  const activeStaffCount = hasActiveSubscription
+    ? aiStaff.filter((s) => s.active && isAiRoleEntitled(currentPlanId, s.id)).length
+    : 0;
+  const remainingCredits = hasActiveSubscription ? Math.max(0, plan.chatCreditsLimit - usage.chatCreditsUsed) : 0;
   const pendingItems = contentItems.filter((c) => c.status === 'pending');
   const approvedItems = contentItems.filter((c) => c.status === 'approved');
   const rejectedItems = contentItems.filter((c) => c.status === 'rejected');
@@ -397,6 +409,89 @@ export function CustomerApp() {
     setBrands((prev) =>
       prev.map((b, i) => (i === activeBrandIndex ? { ...b, [field]: value } : b))
     );
+  }
+
+  async function persistBrandProducts(nextProducts: typeof activeBrand.products, successMsg: string) {
+    const updatedBrand = { ...activeBrand, products: nextProducts };
+    setBrands((prev) => prev.map((b, i) => (i === activeBrandIndex ? updatedBrand : b)));
+    setSavingBrand(true);
+    try {
+      const res = await fetch('/api/brand-profile', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updatedBrand),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        notify(json?.message || 'Gagal menyimpan produk ke Supabase.', 'error');
+        return false;
+      }
+      if (json?.profile) {
+        setBrands((prev) => prev.map((b, i) => (i === activeBrandIndex ? json.profile : b)));
+      }
+      notify(successMsg);
+      return true;
+    } catch {
+      notify('Ralat rangkaian semasa menyimpan produk ke Supabase.', 'error');
+      return false;
+    } finally {
+      setSavingBrand(false);
+    }
+  }
+
+  function startAddProduct() {
+    setEditingProductId(null);
+    setProductDraft({ name: '', category: '', description: '', price: '', usp: '', url: '', imageUrl: '' });
+    setShowProductForm(true);
+  }
+
+  function startEditProduct(p: (typeof activeBrand.products)[number]) {
+    setEditingProductId(p.id);
+    setProductDraft({
+      name: p.name || '',
+      category: p.category || p.promoOffer || '',
+      description: p.description || '',
+      price: p.price || '',
+      usp: p.usp || '',
+      url: p.url || '',
+      imageUrl: p.imageUrl || '',
+    });
+    setShowProductForm(true);
+  }
+
+  async function handleSaveProductDraft() {
+    if (!productDraft.name.trim() || !productDraft.description.trim() || !productDraft.usp.trim()) {
+      notify('Sila lengkapkan Nama Produk, Penerangan Produk dan Keunikan Produk (USP).', 'warning');
+      return;
+    }
+    const nextItem = {
+      id: editingProductId || `prod-${Date.now()}`,
+      name: productDraft.name.trim(),
+      category: productDraft.category.trim(),
+      description: productDraft.description.trim(),
+      price: productDraft.price.trim(),
+      usp: productDraft.usp.trim(),
+      promoOffer: productDraft.category.trim(),
+      url: productDraft.url.trim(),
+      imageUrl: productDraft.imageUrl.trim(),
+    };
+    const nextProducts = editingProductId
+      ? activeBrand.products.map((p) => (p.id === editingProductId ? nextItem : p))
+      : [...activeBrand.products, nextItem];
+    const ok = await persistBrandProducts(
+      nextProducts,
+      editingProductId ? 'Produk dikemas kini & disimpan ke Supabase!' : 'Produk baharu disimpan ke Supabase!'
+    );
+    if (ok) {
+      setShowProductForm(false);
+      setEditingProductId(null);
+      setProductDraft({ name: '', category: '', description: '', price: '', usp: '', url: '', imageUrl: '' });
+    }
+  }
+
+  async function handleDeleteProduct(productId: string) {
+    const nextProducts = activeBrand.products.filter((p) => p.id !== productId);
+    await persistBrandProducts(nextProducts, 'Produk dipadam daripada Supabase.');
   }
 
   async function handleSaveBrandProfile() {
@@ -650,8 +745,10 @@ export function CustomerApp() {
               <div>
                 <div style={{ fontSize: 16, fontWeight: 800 }}>Hi, Boss! 👋</div>
                 <div className="row-center" style={{ gap: 6, marginTop: 2 }}>
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{activeBrand.name}</span>
-                  <span className="badge-violet">{plan.name.replace(' Plan', '')}</span>
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{activeBrand.name || 'Workspace Baharu'}</span>
+                  <span className={hasActiveSubscription ? 'badge-violet' : 'badge-amber'}>
+                    {hasActiveSubscription ? plan.name.replace(' Plan', '') : 'Belum Aktif'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -677,9 +774,11 @@ export function CustomerApp() {
             >
               <div style={{ fontSize: 10, fontWeight: 800, color: 'var(--mint)' }}>● AI Staff</div>
               <div style={{ fontSize: 12, fontWeight: 800, marginTop: 3 }}>
-                {activeStaffCount}/{plan.aiStaffCount} Aktif
+                {hasActiveSubscription ? `${activeStaffCount}/${plan.aiStaffCount} Aktif` : '0 Aktif'}
               </div>
-              <div style={{ fontSize: 9, color: 'var(--text-muted)' }}>Pelan {plan.name.replace(' Plan', '')}</div>
+              <div style={{ fontSize: 9, color: 'var(--text-muted)' }}>
+                {hasActiveSubscription ? `Pelan ${plan.name.replace(' Plan', '')}` : 'Langganan belum aktif'}
+              </div>
             </button>
             <button
               type="button"
@@ -1602,14 +1701,152 @@ export function CustomerApp() {
                         </div>
                       </>
                     )}
-                    {sec.id === 'products' &&
-                      activeBrand.products.map((p) => (
-                        <div key={p.id} style={{ background: 'var(--bg-input)', padding: 10, borderRadius: 12, border: '1px solid var(--border-subtle)' }}>
-                          <div style={{ fontSize: 12, fontWeight: 800 }}>{p.name}</div>
-                          <div style={{ fontSize: 10, color: 'var(--mint)' }}>{p.price}</div>
-                          <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 3 }}>USP: {p.usp}</div>
-                        </div>
-                      ))}
+                    {sec.id === 'products' && (
+                      <div className="stack-sm">
+                        {activeBrand.products.length === 0 && !showProductForm && (
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 2px' }}>
+                            Belum ada produk atau servis didaftarkan. Tambah sekurang-kurangnya 1 produk/servis lengkap (Nama, Penerangan & USP) untuk melengkapkan bahagian ini.
+                          </div>
+                        )}
+
+                        {activeBrand.products.map((p) => (
+                          <div key={p.id} style={{ background: 'var(--bg-input)', padding: 10, borderRadius: 12, border: '1px solid var(--border-subtle)' }} className="stack-xs">
+                            <div className="row-between">
+                              <div>
+                                <div style={{ fontSize: 12, fontWeight: 800 }}>{p.name}</div>
+                                {(p.category || p.promoOffer) && (
+                                  <div style={{ fontSize: 10, color: 'var(--cyan)' }}>{p.category || p.promoOffer}</div>
+                                )}
+                              </div>
+                              <div className="row-center" style={{ gap: 6 }}>
+                                <button
+                                  type="button"
+                                  className="btn-ghost"
+                                  style={{ width: 'auto', padding: '4px 8px', fontSize: 10 }}
+                                  onClick={() => startEditProduct(p)}
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-ghost"
+                                  style={{ width: 'auto', padding: '4px 8px', fontSize: 10, color: 'var(--danger-soft)', borderColor: 'rgba(255,66,108,0.35)' }}
+                                  disabled={savingBrand}
+                                  onClick={() => handleDeleteProduct(p.id)}
+                                >
+                                  Padam
+                                </button>
+                              </div>
+                            </div>
+                            {p.price && <div style={{ fontSize: 10, color: 'var(--mint)' }}>{p.price}</div>}
+                            <div style={{ fontSize: 10, color: '#CBD5E1' }}>{p.description}</div>
+                            <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>USP: {p.usp}</div>
+                            {p.url && <div style={{ fontSize: 10, color: 'var(--cyan)' }}>{p.url}</div>}
+                          </div>
+                        ))}
+
+                        {showProductForm && (
+                          <div style={{ background: 'var(--bg-input)', padding: 12, borderRadius: 14, border: '1px solid rgba(139,92,246,0.4)' }} className="stack-sm">
+                            <div className="row-between">
+                              <strong style={{ fontSize: 12 }}>{editingProductId ? 'Edit Produk / Servis' : 'Tambah Produk / Servis'}</strong>
+                              <button
+                                type="button"
+                                className="btn-ghost"
+                                style={{ width: 'auto', padding: '3px 8px', fontSize: 10 }}
+                                onClick={() => {
+                                  setShowProductForm(false);
+                                  setEditingProductId(null);
+                                }}
+                              >
+                                Batal
+                              </button>
+                            </div>
+                            <div>
+                              <div className="row-between"><label className="field-label">Nama Produk / Servis</label><span className="badge-req">Wajib</span></div>
+                              <input
+                                className="input-box"
+                                placeholder="Contoh: MTC Signal Hub"
+                                value={productDraft.name}
+                                onChange={(e) => setProductDraft((d) => ({ ...d, name: e.target.value }))}
+                              />
+                            </div>
+                            <div>
+                              <label className="field-label">Kategori</label>
+                              <input
+                                className="input-box"
+                                placeholder="Contoh: Aplikasi SaaS"
+                                value={productDraft.category}
+                                onChange={(e) => setProductDraft((d) => ({ ...d, category: e.target.value }))}
+                              />
+                            </div>
+                            <div>
+                              <div className="row-between"><label className="field-label">Penerangan Produk</label><span className="badge-req">Wajib</span></div>
+                              <textarea
+                                className="textarea-box"
+                                rows={3}
+                                placeholder="Terangkan fungsi dan manfaat produk..."
+                                value={productDraft.description}
+                                onChange={(e) => setProductDraft((d) => ({ ...d, description: e.target.value }))}
+                              />
+                            </div>
+                            <div>
+                              <label className="field-label">Harga (Pilihan)</label>
+                              <input
+                                className="input-box"
+                                placeholder="Contoh: RM49/bulan"
+                                value={productDraft.price}
+                                onChange={(e) => setProductDraft((d) => ({ ...d, price: e.target.value }))}
+                              />
+                            </div>
+                            <div>
+                              <div className="row-between"><label className="field-label">Keunikan Produk (USP)</label><span className="badge-req">Wajib</span></div>
+                              <textarea
+                                className="textarea-box"
+                                rows={2}
+                                placeholder="Apa yang membezakan produk ini?"
+                                value={productDraft.usp}
+                                onChange={(e) => setProductDraft((d) => ({ ...d, usp: e.target.value }))}
+                              />
+                            </div>
+                            <div>
+                              <label className="field-label">Link Produk (Pilihan)</label>
+                              <input
+                                className="input-box"
+                                placeholder="https://..."
+                                value={productDraft.url}
+                                onChange={(e) => setProductDraft((d) => ({ ...d, url: e.target.value }))}
+                              />
+                            </div>
+                            <div>
+                              <label className="field-label">Gambar Produk (Pilihan — URL / Rujukan)</label>
+                              <input
+                                className="input-box"
+                                placeholder="https://... (pilihan)"
+                                value={productDraft.imageUrl}
+                                onChange={(e) => setProductDraft((d) => ({ ...d, imageUrl: e.target.value }))}
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              className="btn-primary-mint"
+                              disabled={savingBrand}
+                              onClick={handleSaveProductDraft}
+                            >
+                              {savingBrand ? 'Menyimpan...' : 'Simpan Produk'}
+                            </button>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ borderColor: 'rgba(139,92,246,0.55)', color: '#C4B5FD', fontWeight: 800 }}
+                          onClick={startAddProduct}
+                        >
+                          {activeBrand.products.length > 0 ? '+ Tambah Produk / Servis Lain' : '+ Tambah Produk / Servis'}
+                        </button>
+                      </div>
+                    )}
                     {sec.id === 'audience' && (
                       <>
                         <div>
@@ -1641,8 +1878,24 @@ export function CustomerApp() {
                     {sec.id === 'guardrails' && (
                       <>
                         <div>
-                          <div className="row-between"><label className="field-label">Tuntutan Dilarang</label><span className="badge-req">Wajib</span></div>
+                          <div className="row-between"><label className="field-label">Tuntutan Dilarang Bisnes</label><span className="badge-req">Wajib</span></div>
                           <textarea className="textarea-box" rows={2} value={activeBrand.prohibitedClaims} onChange={(e) => updateBrandField('prohibitedClaims', e.target.value)} />
+                        </div>
+                        <div>
+                          <div className="row-between"><label className="field-label">Perkataan / Frasa Terlarang</label><span className="badge-req">Wajib</span></div>
+                          <input className="input-box" placeholder="Cth: dijamin untung, skim cepat kaya" value={activeBrand.restrictedWords} onChange={(e) => updateBrandField('restrictedWords', e.target.value)} />
+                        </div>
+                        <div>
+                          <div className="row-between"><label className="field-label">Topik Perlu Dielakkan</label><span className="badge-req">Wajib</span></div>
+                          <input className="input-box" placeholder="Cth: politik kepartian, isu sensitif" value={activeBrand.topicsToAvoid} onChange={(e) => updateBrandField('topicsToAvoid', e.target.value)} />
+                        </div>
+                        <div>
+                          <div className="row-between"><label className="field-label">Pematuhan Industri</label><span className="badge-req">Wajib</span></div>
+                          <input className="input-box" placeholder="Cth: Garis panduan pengiklanan beretika Malaysia" value={activeBrand.industryCompliance} onChange={(e) => updateBrandField('industryCompliance', e.target.value)} />
+                        </div>
+                        <div>
+                          <div className="row-between"><label className="field-label">Arahan Tambahan AI Staff</label><span className="badge-req">Wajib</span></div>
+                          <textarea className="textarea-box" rows={2} placeholder="Cth: Utamakan nilai pendidikan sebelum promosi" value={activeBrand.aiAdditionalInstructions} onChange={(e) => updateBrandField('aiAdditionalInstructions', e.target.value)} />
                         </div>
                         <div style={{ padding: 11, borderRadius: 12, background: 'linear-gradient(135deg,#0E2924,#171E36)', border: '1px solid rgba(0,239,165,0.42)' }}>
                           <div className="row-between">
@@ -1679,7 +1932,7 @@ export function CustomerApp() {
               ))}
             </div>
             <div style={{ background: 'var(--bg-input)', padding: 10, borderRadius: 12, fontSize: 11, color: '#CBD5E1' }}>
-              Konteks aktif untuk <strong>{selectedAiKnowRole.toUpperCase()}</strong>: Jenama <strong>{activeBrand.name}</strong> ({activeBrand.niche}), objektif <strong>{activeBrand.primaryObjective}</strong>, bahasa <strong>{activeBrand.language}</strong>, CTA &quot;{activeBrand.cta}&quot;.
+              Konteks aktif untuk <strong>{selectedAiKnowRole.toUpperCase()}</strong>: Jenama <strong>{activeBrand.name || 'Belum diisi'}</strong> ({activeBrand.niche || 'N/A'}), produk <strong>{activeBrand.products.length > 0 ? activeBrand.products.map((p) => p.name).join(', ') : 'Tiada produk lagi'}</strong>, objektif <strong>{activeBrand.primaryObjective || 'N/A'}</strong>, bahasa <strong>{activeBrand.language || 'N/A'}</strong>, CTA &quot;{activeBrand.cta || 'N/A'}&quot;.
             </div>
           </div>
 

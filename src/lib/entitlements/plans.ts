@@ -108,6 +108,7 @@ export function validateCreditDeduction(
 export interface BrandProductInput {
   id: string;
   name: string;
+  category?: string;
   description: string;
   usp: string;
   price?: string;

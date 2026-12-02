@@ -6,11 +6,13 @@ import { calculateBrandCompleteness, type BrandProfileInput } from '@/lib/entitl
 const ProductSchema = z.object({
   id: z.string().optional(),
   name: z.string().default(''),
+  category: z.string().optional().default(''),
   description: z.string().default(''),
   usp: z.string().default(''),
   price: z.string().optional().default(''),
   promoOffer: z.string().optional().default(''),
   url: z.string().optional().default(''),
+  imageUrl: z.string().optional().default(''),
 });
 
 const BrandProfilePayloadSchema = z.object({
@@ -62,7 +64,7 @@ export async function GET() {
       .maybeSingle(),
     supabase
       .from('products')
-      .select('id, name, description, usp, price_display, promo_offer, product_url')
+      .select('id, name, description, usp, price_display, promo_offer, product_url, image_storage_key')
       .eq('workspace_id', customer.workspaceId)
       .eq('is_active', true)
       .order('created_at', { ascending: true }),
@@ -83,11 +85,13 @@ export async function GET() {
     products: (productsRows || []).map((p) => ({
       id: p.id,
       name: p.name,
+      category: p.promo_offer || '',
       description: p.description,
       usp: p.usp,
       price: p.price_display || '',
       promoOffer: p.promo_offer || '',
       url: p.product_url || '',
+      imageUrl: p.image_storage_key || '',
     })),
     audience: versionRow?.target_audience ?? '',
     primaryObjective: versionRow?.primary_objective ?? '',
@@ -150,11 +154,13 @@ export async function PUT(request: NextRequest) {
     products: payload.products.map((p, i) => ({
       id: p.id || `prod-${i}`,
       name: p.name,
+      category: p.category || p.promoOffer || '',
       description: p.description,
       usp: p.usp,
       price: p.price,
-      promoOffer: p.promoOffer,
+      promoOffer: p.category || p.promoOffer || '',
       url: p.url,
+      imageUrl: p.imageUrl || '',
     })),
   };
 
@@ -241,8 +247,9 @@ export async function PUT(request: NextRequest) {
         description: p.description.trim(),
         usp: p.usp.trim(),
         price_display: p.price?.trim() || '',
-        promo_offer: p.promoOffer?.trim() || '',
+        promo_offer: (p.category || p.promoOffer || '').trim(),
         product_url: p.url?.trim() || '',
+        image_storage_key: p.imageUrl?.trim() || '',
         is_active: true,
       }))
     );
