@@ -105,6 +105,11 @@ export function validateCreditDeduction(
   return { ok: true, newBalance: currentBalance - deductAmount };
 }
 
+export interface ProductImageRef {
+  storageKey: string;
+  previewUrl: string;
+}
+
 export interface BrandProductInput {
   id: string;
   name: string;
@@ -115,6 +120,7 @@ export interface BrandProductInput {
   promoOffer?: string;
   url?: string;
   imageUrl?: string;
+  images?: ProductImageRef[];
 }
 
 export interface BrandProfileInput {

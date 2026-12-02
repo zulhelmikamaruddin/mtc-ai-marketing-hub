@@ -1,7 +1,18 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import { requireCustomerSession } from '@/lib/auth/guards';
-import { calculateBrandCompleteness, type BrandProfileInput } from '@/lib/entitlements/plans';
+import { calculateBrandCompleteness, type BrandProfileInput, type ProductImageRef } from '@/lib/entitlements/plans';
+import {
+  isWorkspaceProductStorageKey,
+  MAX_PRODUCT_IMAGES,
+  parseStoredProductImageKeys,
+  serializeProductImageKeys,
+} from '@/lib/media/product-images';
+
+const ProductImageRefSchema = z.object({
+  storageKey: z.string(),
+  previewUrl: z.string().optional().default(''),
+});
 
 const ProductSchema = z.object({
   id: z.string().optional(),
@@ -13,6 +24,7 @@ const ProductSchema = z.object({
   promoOffer: z.string().optional().default(''),
   url: z.string().optional().default(''),
   imageUrl: z.string().optional().default(''),
+  images: z.array(ProductImageRefSchema).max(MAX_PRODUCT_IMAGES).optional().default([]),
 });
 
 const BrandProfilePayloadSchema = z.object({
@@ -75,6 +87,36 @@ export async function GET() {
       .eq('is_active', true),
   ]);
 
+  const resolvedProducts = await Promise.all(
+    (productsRows || []).map(async (p) => {
+      const rawKeys = parseStoredProductImageKeys(p.image_storage_key);
+      const uploadedKeys = rawKeys.filter((k) => isWorkspaceProductStorageKey(customer.workspaceId, k));
+      const externalUrl = rawKeys.find((k) => /^https?:\/\//i.test(k)) || '';
+
+      const signedImages: ProductImageRef[] = await Promise.all(
+        uploadedKeys.slice(0, MAX_PRODUCT_IMAGES).map(async (storageKey) => {
+          const { data: signed } = await supabase.storage
+            .from('brand-media')
+            .createSignedUrl(storageKey, 3600);
+          return { storageKey, previewUrl: signed?.signedUrl || '' };
+        })
+      );
+
+      return {
+        id: p.id,
+        name: p.name,
+        category: p.promo_offer || '',
+        description: p.description,
+        usp: p.usp,
+        price: p.price_display || '',
+        promoOffer: p.promo_offer || '',
+        url: p.product_url || '',
+        imageUrl: externalUrl,
+        images: signedImages,
+      };
+    })
+  );
+
   const profile: BrandProfileInput = {
     id: customer.workspaceId,
     name: versionRow?.brand_name ?? '',
@@ -82,17 +124,7 @@ export async function GET() {
     description: versionRow?.business_description ?? '',
     website: versionRow?.website_url ?? '',
     landingPage: versionRow?.landing_page_url ?? '',
-    products: (productsRows || []).map((p) => ({
-      id: p.id,
-      name: p.name,
-      category: p.promo_offer || '',
-      description: p.description,
-      usp: p.usp,
-      price: p.price_display || '',
-      promoOffer: p.promo_offer || '',
-      url: p.product_url || '',
-      imageUrl: p.image_storage_key || '',
-    })),
+    products: resolvedProducts,
     audience: versionRow?.target_audience ?? '',
     primaryObjective: versionRow?.primary_objective ?? '',
     painPoints: versionRow?.pain_points ?? '',
@@ -161,6 +193,7 @@ export async function PUT(request: NextRequest) {
       promoOffer: p.category || p.promoOffer || '',
       url: p.url,
       imageUrl: p.imageUrl || '',
+      images: p.images || [],
     })),
   };
 
@@ -236,23 +269,59 @@ export async function PUT(request: NextRequest) {
       .eq('id', customer.workspaceId);
   }
 
-  // Sync products (replace active list for this workspace)
+  // Sync products (replace active list for this workspace + safely clean up orphaned product files)
+  const { data: previousProducts } = await supabase
+    .from('products')
+    .select('image_storage_key')
+    .eq('workspace_id', customer.workspaceId);
+
+  const previousKeys = new Set<string>();
+  for (const prev of previousProducts || []) {
+    for (const k of parseStoredProductImageKeys(prev.image_storage_key)) {
+      if (isWorkspaceProductStorageKey(customer.workspaceId, k)) {
+        previousKeys.add(k);
+      }
+    }
+  }
+
   await supabase.from('products').delete().eq('workspace_id', customer.workspaceId);
   const validProducts = payload.products.filter((p) => p.name.trim() || p.description.trim() || p.usp.trim());
+  const retainedKeys = new Set<string>();
+
   if (validProducts.length > 0) {
     await supabase.from('products').insert(
-      validProducts.map((p) => ({
-        workspace_id: customer.workspaceId,
-        name: p.name.trim(),
-        description: p.description.trim(),
-        usp: p.usp.trim(),
-        price_display: p.price?.trim() || '',
-        promo_offer: (p.category || p.promoOffer || '').trim(),
-        product_url: p.url?.trim() || '',
-        image_storage_key: p.imageUrl?.trim() || '',
-        is_active: true,
-      }))
+      validProducts.map((p) => {
+        const uploadedKeys = (p.images || [])
+          .map((img) => img.storageKey)
+          .filter((k) => isWorkspaceProductStorageKey(customer.workspaceId, k))
+          .slice(0, MAX_PRODUCT_IMAGES);
+        uploadedKeys.forEach((k) => retainedKeys.add(k));
+        const extUrl = p.imageUrl?.trim() && /^https?:\/\//i.test(p.imageUrl.trim()) ? [p.imageUrl.trim()] : [];
+        const combined = [...uploadedKeys, ...extUrl].slice(0, MAX_PRODUCT_IMAGES);
+        return {
+          workspace_id: customer.workspaceId,
+          name: p.name.trim(),
+          description: p.description.trim(),
+          usp: p.usp.trim(),
+          price_display: p.price?.trim() || '',
+          promo_offer: (p.category || p.promoOffer || '').trim(),
+          product_url: p.url?.trim() || '',
+          image_storage_key: serializeProductImageKeys(combined),
+          is_active: true,
+        };
+      })
     );
+  }
+
+  // Safely clean up any previously linked private product images removed from all products
+  const orphanKeys = Array.from(previousKeys).filter((k) => !retainedKeys.has(k));
+  if (orphanKeys.length > 0) {
+    await supabase.storage.from('brand-media').remove(orphanKeys);
+    await supabase
+      .from('brand_assets')
+      .delete()
+      .eq('workspace_id', customer.workspaceId)
+      .in('storage_key', orphanKeys);
   }
 
   // Sync content pillars

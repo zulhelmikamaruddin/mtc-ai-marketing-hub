@@ -119,7 +119,17 @@ export function CustomerApp() {
   const [ticketMessage, setTicketMessage] = useState('');
   const [showProductForm, setShowProductForm] = useState(false);
   const [editingProductId, setEditingProductId] = useState<string | null>(null);
-  const [productDraft, setProductDraft] = useState({
+  const [uploadingProductImage, setUploadingProductImage] = useState(false);
+  const [productDraft, setProductDraft] = useState<{
+    name: string;
+    category: string;
+    description: string;
+    price: string;
+    usp: string;
+    url: string;
+    imageUrl: string;
+    images: Array<{ storageKey: string; previewUrl: string }>;
+  }>({
     name: '',
     category: '',
     description: '',
@@ -127,6 +137,7 @@ export function CustomerApp() {
     usp: '',
     url: '',
     imageUrl: '',
+    images: [],
   });
 
   // Phase 6.1: Hydrate ALL Customer PWA data strictly from real Supabase APIs (ZERO prototype fallback)
@@ -439,9 +450,116 @@ export function CustomerApp() {
     }
   }
 
+  async function compressImageIfOversized(file: File): Promise<File> {
+    if (typeof window === 'undefined' || !file.type.startsWith('image/')) return file;
+    return new Promise((resolve) => {
+      const img = new Image();
+      const objUrl = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(objUrl);
+        const maxDim = 1600;
+        const { width, height } = img;
+        if (width <= maxDim && height <= maxDim && file.size <= 1.5 * 1024 * 1024) {
+          resolve(file);
+          return;
+        }
+        const scale = Math.min(1, maxDim / Math.max(width, height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(width * scale);
+        canvas.height = Math.round(height * scale);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(file);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const outType = file.type === 'image/png' ? 'image/png' : 'image/webp';
+        canvas.toBlob(
+          (blob) => {
+            if (!blob || blob.size >= file.size) {
+              resolve(file);
+              return;
+            }
+            const ext = outType === 'image/png' ? 'png' : 'webp';
+            resolve(new File([blob], `product.${ext}`, { type: outType }));
+          },
+          outType,
+          0.85
+        );
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        resolve(file);
+      };
+      img.src = objUrl;
+    });
+  }
+
+  async function handleUploadProductImages(files: FileList | null, replaceIndex?: number) {
+    if (!files || files.length === 0) return;
+    const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    const current = [...productDraft.images];
+    const availableSlots = replaceIndex !== undefined ? 1 : Math.max(0, 3 - current.length);
+
+    if (availableSlots <= 0) {
+      notify('Maksimum 3 gambar bagi setiap produk telah dicapai.', 'warning');
+      return;
+    }
+
+    const toProcess = Array.from(files).slice(0, availableSlots);
+    setUploadingProductImage(true);
+    try {
+      for (const rawFile of toProcess) {
+        if (!allowed.includes(rawFile.type.toLowerCase())) {
+          notify('Hanya format JPG, JPEG, PNG dan WEBP dibenarkan.', 'error');
+          continue;
+        }
+        const prepared = await compressImageIfOversized(rawFile);
+        if (prepared.size > 5 * 1024 * 1024) {
+          notify('Saiz gambar melebihi had maksimum 5 MB.', 'error');
+          continue;
+        }
+
+        const fd = new FormData();
+        fd.append('file', prepared);
+        const res = await fetch('/api/brand-profile/product-images', { method: 'POST', body: fd });
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json?.ok) {
+          notify(json?.message || 'Gagal memuat naik gambar produk.', 'error');
+          continue;
+        }
+
+        const uploaded = { storageKey: String(json.storageKey), previewUrl: String(json.previewUrl || '') };
+        if (replaceIndex !== undefined && current[replaceIndex]) {
+          const oldKey = current[replaceIndex].storageKey;
+          current[replaceIndex] = uploaded;
+          fetch(`/api/brand-profile/product-images?storageKey=${encodeURIComponent(oldKey)}`, { method: 'DELETE' }).catch(() => null);
+        } else if (current.length < 3) {
+          current.push(uploaded);
+        }
+      }
+      setProductDraft((d) => ({ ...d, images: current }));
+      notify('Gambar produk berjaya dimuat naik ke storan peribadi (0 kredit AI ditolak).');
+    } catch {
+      notify('Ralat rangkaian semasa memuat naik gambar produk.', 'error');
+    } finally {
+      setUploadingProductImage(false);
+    }
+  }
+
+  async function handleRemoveProductImage(index: number) {
+    const target = productDraft.images[index];
+    if (!target) return;
+    setProductDraft((d) => ({ ...d, images: d.images.filter((_, idx) => idx !== index) }));
+    fetch(`/api/brand-profile/product-images?storageKey=${encodeURIComponent(target.storageKey)}`, {
+      method: 'DELETE',
+    }).catch(() => null);
+    notify('Gambar produk dipadam.');
+  }
+
   function startAddProduct() {
     setEditingProductId(null);
-    setProductDraft({ name: '', category: '', description: '', price: '', usp: '', url: '', imageUrl: '' });
+    setProductDraft({ name: '', category: '', description: '', price: '', usp: '', url: '', imageUrl: '', images: [] });
     setShowProductForm(true);
   }
 
@@ -455,6 +573,7 @@ export function CustomerApp() {
       usp: p.usp || '',
       url: p.url || '',
       imageUrl: p.imageUrl || '',
+      images: Array.isArray(p.images) ? p.images : [],
     });
     setShowProductForm(true);
   }
@@ -474,6 +593,7 @@ export function CustomerApp() {
       promoOffer: productDraft.category.trim(),
       url: productDraft.url.trim(),
       imageUrl: productDraft.imageUrl.trim(),
+      images: productDraft.images.slice(0, 3),
     };
     const nextProducts = editingProductId
       ? activeBrand.products.map((p) => (p.id === editingProductId ? nextItem : p))
@@ -485,7 +605,7 @@ export function CustomerApp() {
     if (ok) {
       setShowProductForm(false);
       setEditingProductId(null);
-      setProductDraft({ name: '', category: '', description: '', price: '', usp: '', url: '', imageUrl: '' });
+      setProductDraft({ name: '', category: '', description: '', price: '', usp: '', url: '', imageUrl: '', images: [] });
     }
   }
 
@@ -1742,6 +1862,25 @@ export function CustomerApp() {
                             <div style={{ fontSize: 10, color: '#CBD5E1' }}>{p.description}</div>
                             <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>USP: {p.usp}</div>
                             {p.url && <div style={{ fontSize: 10, color: 'var(--cyan)' }}>{p.url}</div>}
+                            {((p.images && p.images.length > 0) || p.imageUrl) && (
+                              <div className="grid-3" style={{ gap: 6, marginTop: 6 }}>
+                                {(p.images || []).map((img, idx) => (
+                                  <img
+                                    key={img.storageKey || idx}
+                                    src={img.previewUrl}
+                                    alt={`${p.name} ${idx + 1}`}
+                                    style={{ width: '100%', height: 64, objectFit: 'cover', borderRadius: 8, border: '1px solid var(--border-subtle)' }}
+                                  />
+                                ))}
+                                {p.imageUrl && (!p.images || p.images.length < 3) && (
+                                  <img
+                                    src={p.imageUrl}
+                                    alt={`${p.name} URL`}
+                                    style={{ width: '100%', height: 64, objectFit: 'cover', borderRadius: 8, border: '1px solid var(--border-subtle)' }}
+                                  />
+                                )}
+                              </div>
+                            )}
                           </div>
                         ))}
 
@@ -1817,11 +1956,124 @@ export function CustomerApp() {
                                 onChange={(e) => setProductDraft((d) => ({ ...d, url: e.target.value }))}
                               />
                             </div>
-                            <div>
-                              <label className="field-label">Gambar Produk (Pilihan — URL / Rujukan)</label>
+                            <div style={{ border: '1px solid rgba(139,92,246,0.45)', borderRadius: 14, padding: 12, textAlign: 'center', background: 'rgba(139,92,246,0.06)' }} className="stack-xs">
+                              <div style={{ fontSize: 18 }}>🖼️</div>
+                              <div style={{ fontSize: 12, fontWeight: 800 }}>Muat Naik Gambar Produk</div>
+                              <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Pilih gambar daripada telefon atau komputer</div>
+                              <div style={{ fontSize: 9, color: 'var(--text-dim)' }}>JPG, PNG, WEBP • Maksimum 5 MB/gambar</div>
+                              <label
+                                className="btn-primary-violet"
+                                style={{ display: 'block', cursor: uploadingProductImage ? 'wait' : 'pointer', textAlign: 'center', marginTop: 4 }}
+                              >
+                                {uploadingProductImage ? 'Memuat naik...' : 'Pilih Gambar'}
+                                <input
+                                  type="file"
+                                  accept="image/jpeg,image/png,image/webp"
+                                  multiple
+                                  disabled={uploadingProductImage || productDraft.images.length >= 3}
+                                  style={{ display: 'none' }}
+                                  onChange={(e) => {
+                                    handleUploadProductImages(e.target.files);
+                                    e.target.value = '';
+                                  }}
+                                />
+                              </label>
+                            </div>
+
+                            <div className="grid-3" style={{ gap: 8 }}>
+                              {[0, 1, 2].map((slotIdx) => {
+                                const img = productDraft.images[slotIdx];
+                                return (
+                                  <div
+                                    key={slotIdx}
+                                    style={{
+                                      border: '1px solid var(--border-subtle)',
+                                      borderRadius: 12,
+                                      minHeight: 84,
+                                      position: 'relative',
+                                      overflow: 'hidden',
+                                      background: 'rgba(255,255,255,0.02)',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                    }}
+                                  >
+                                    {img ? (
+                                      <>
+                                        <img
+                                          src={img.previewUrl}
+                                          alt={`Gambar ${slotIdx + 1}`}
+                                          style={{ width: '100%', height: 84, objectFit: 'cover' }}
+                                        />
+                                        <div style={{ position: 'absolute', bottom: 4, left: 4, right: 4, display: 'flex', justifyContent: 'space-between', gap: 4 }}>
+                                          <label
+                                            style={{
+                                              background: 'rgba(8,11,18,0.82)',
+                                              color: '#E2E8F0',
+                                              fontSize: 9,
+                                              fontWeight: 700,
+                                              padding: '2px 6px',
+                                              borderRadius: 6,
+                                              cursor: 'pointer',
+                                            }}
+                                          >
+                                            Ganti
+                                            <input
+                                              type="file"
+                                              accept="image/jpeg,image/png,image/webp"
+                                              style={{ display: 'none' }}
+                                              onChange={(e) => {
+                                                handleUploadProductImages(e.target.files, slotIdx);
+                                                e.target.value = '';
+                                              }}
+                                            />
+                                          </label>
+                                          <button
+                                            type="button"
+                                            style={{
+                                              background: 'rgba(255,66,108,0.88)',
+                                              color: '#fff',
+                                              fontSize: 9,
+                                              fontWeight: 800,
+                                              padding: '2px 6px',
+                                              borderRadius: 6,
+                                            }}
+                                            onClick={() => handleRemoveProductImage(slotIdx)}
+                                          >
+                                            ✕
+                                          </button>
+                                        </div>
+                                      </>
+                                    ) : (
+                                      <label style={{ cursor: 'pointer', textAlign: 'center', padding: 8, width: '100%' }}>
+                                        <div style={{ fontSize: 14, opacity: 0.7 }}>🖼️</div>
+                                        <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>Gambar {slotIdx + 1}</div>
+                                        <input
+                                          type="file"
+                                          accept="image/jpeg,image/png,image/webp"
+                                          disabled={uploadingProductImage}
+                                          style={{ display: 'none' }}
+                                          onChange={(e) => {
+                                            handleUploadProductImages(e.target.files);
+                                            e.target.value = '';
+                                          }}
+                                        />
+                                      </label>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            <div style={{ fontSize: 9, color: 'var(--text-muted)' }}>
+                              Cadangan maksimum 3 gambar bagi setiap produk. Disimpan dalam storan peribadi (0 kredit AI ditolak).
+                            </div>
+
+                            <div style={{ borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: 8 }}>
+                              <label className="field-label">URL Gambar (Pilihan tambahan)</label>
                               <input
                                 className="input-box"
-                                placeholder="https://... (pilihan)"
+                                placeholder="https://..."
                                 value={productDraft.imageUrl}
                                 onChange={(e) => setProductDraft((d) => ({ ...d, imageUrl: e.target.value }))}
                               />
@@ -1829,7 +2081,7 @@ export function CustomerApp() {
                             <button
                               type="button"
                               className="btn-primary-mint"
-                              disabled={savingBrand}
+                              disabled={savingBrand || uploadingProductImage}
                               onClick={handleSaveProductDraft}
                             >
                               {savingBrand ? 'Menyimpan...' : 'Simpan Produk'}
