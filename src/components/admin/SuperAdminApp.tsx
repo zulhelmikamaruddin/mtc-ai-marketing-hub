@@ -648,7 +648,7 @@ export function SuperAdminApp() {
 
           <div className="card-hero stack-sm">
             <div className="row-between">
-              <span style={{ fontSize: 11, fontWeight: 800, color: 'var(--mint-soft)' }}>MRR AKTIF (STAGING DEMO)</span>
+              <span style={{ fontSize: 11, fontWeight: 800, color: 'var(--mint-soft)' }}>MRR AKTIF (LIVE DB)</span>
               <span className="badge-mint">{customerStats.active} Aktif • {customerStats.trial} Trial</span>
             </div>
             <div style={{ fontSize: 26, fontWeight: 900 }}>
@@ -1052,7 +1052,7 @@ export function SuperAdminApp() {
               <div style={{ fontSize: 16, fontWeight: 900 }}>Reports & Analytics</div>
               <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Definisi Tepat: ARR = 12 × MRR • N/A jika belum aktif</div>
             </div>
-            <span className="badge-amber">STAGING</span>
+            <span className="badge-mint">LIVE DB</span>
           </div>
 
           <div className="h-scroll">
@@ -1065,7 +1065,7 @@ export function SuperAdminApp() {
 
           <div className="grid-2">
             <div className="card">
-              <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>MRR Aktif (Demo)</div>
+              <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>MRR Aktif</div>
               <div style={{ fontSize: 17, fontWeight: 900, color: 'var(--mint)' }}>RM {customerStats.mrr.toLocaleString()}</div>
             </div>
             <div className="card">

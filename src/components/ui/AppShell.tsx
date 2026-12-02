@@ -23,7 +23,7 @@ interface AppShellProps {
 }
 
 export function AppShell({
-  envBadge = 'STAGING • PHASE 1',
+  envBadge = 'MTC HUB',
   statusRight = 'MYT',
   subHeader,
   toast,

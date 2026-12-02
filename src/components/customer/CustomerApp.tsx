@@ -695,7 +695,7 @@ export function CustomerApp() {
                 {autoPostingActive ? `${automation.eveningTime} MYT` : 'Dijeda'}
               </div>
               <div style={{ fontSize: 9, color: 'var(--text-muted)' }}>
-                {autoPostingActive ? 'Staging Queue' : 'Emergency Pause'}
+                {autoPostingActive ? 'Barisan Aktif' : 'Dijeda'}
               </div>
             </button>
             <button
@@ -718,7 +718,7 @@ export function CustomerApp() {
           <div className="stack-sm">
             <div className="row-between">
               <span style={{ fontSize: 13, fontWeight: 800 }}>Overview Hari Ini</span>
-              <span className="badge-amber">DEMO • {initial.dates.todayFormatted}</span>
+              <span className="badge-mint">{initial.dates.todayFormatted}</span>
             </div>
             <div className="grid-2">
               <div className="card">
@@ -730,25 +730,31 @@ export function CustomerApp() {
                 <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{connectedCount}/{plan.socialLimit} Destinasi</div>
               </div>
               <div className="card">
-                <div style={{ fontSize: 10, color: 'var(--mint-soft)', fontWeight: 700 }}>📊 Views (DEMO)</div>
+                <div style={{ fontSize: 10, color: 'var(--mint-soft)', fontWeight: 700 }}>📊 Views / Reach</div>
                 <div style={{ fontSize: 17, fontWeight: 900, marginTop: 3 }}>
-                  24.8K <span style={{ fontSize: 11, color: 'var(--mint)' }}>+18%</span>
+                  {liveAnalytics ? (liveAnalytics.reach ?? liveAnalytics.views ?? 'N/A') : 'N/A'}
                 </div>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Data Simulasi</div>
+                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                  {liveAnalytics && (liveAnalytics.reach !== null || liveAnalytics.views !== null) ? 'Data Sebenar' : 'Tiada Data API'}
+                </div>
               </div>
               <div className="card">
                 <div style={{ fontSize: 10, color: '#F472B6', fontWeight: 700 }}>❤️ Engagement</div>
                 <div style={{ fontSize: 17, fontWeight: 900, marginTop: 3 }}>
-                  1,240 <span style={{ fontSize: 11, color: 'var(--mint)' }}>↑+26%</span>
+                  {liveAnalytics ? (liveAnalytics.engagement ?? 'N/A') : 'N/A'}
                 </div>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Data Simulasi</div>
+                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                  {liveAnalytics && liveAnalytics.engagement !== null ? 'Data Sebenar' : 'Tiada Data API'}
+                </div>
               </div>
               <div className="card">
                 <div style={{ fontSize: 10, color: 'var(--cyan)', fontWeight: 700 }}>👥 Followers</div>
                 <div style={{ fontSize: 17, fontWeight: 900, marginTop: 3 }}>
-                  +86 <span style={{ fontSize: 11, color: 'var(--mint)' }}>↑+12%</span>
+                  {liveAnalytics ? (liveAnalytics.followers ?? 'N/A') : 'N/A'}
                 </div>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>Data Simulasi</div>
+                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                  {liveAnalytics && liveAnalytics.followers !== null ? 'Data Sebenar' : 'Tiada Data API'}
+                </div>
               </div>
             </div>
           </div>
@@ -1185,7 +1191,7 @@ export function CustomerApp() {
                 </div>
                 <div style={{ fontSize: 13, fontWeight: 800 }}>Auto Posting</div>
                 <div style={{ fontSize: 11, fontWeight: 800, color: autoPostingActive ? 'var(--mint)' : 'var(--danger)' }}>
-                  {autoPostingActive ? 'Aktif (Staging)' : 'Dijeda (Paused)'}
+                  {autoPostingActive ? 'Aktif (Mod Mock)' : 'Dijeda (Paused)'}
                 </div>
               </div>
 
@@ -1243,8 +1249,11 @@ export function CustomerApp() {
               </button>
 
               <div className="stack-sm">
-                <div style={{ fontSize: 12, fontWeight: 800 }}>Barisan Penerbitan (DEMO)</div>
-                {publishJobs.map((job) => (
+                <div style={{ fontSize: 12, fontWeight: 800 }}>Barisan Penerbitan ({publishJobs.length})</div>
+                {publishJobs.length === 0 ? (
+                  <EmptyState title="Tiada Tugas Penerbitan" description="Belum ada kandungan yang dijadualkan dalam Supabase." />
+                ) : (
+                  publishJobs.map((job) => (
                   <div key={job.id} className="card stack-xs">
                     <div className="row-between">
                       <span style={{ fontSize: 12, fontWeight: 800 }}>{job.contentTitle}</span>
@@ -1257,7 +1266,8 @@ export function CustomerApp() {
                       <span style={{ fontFamily: 'monospace' }}>{job.idempotencyKey}</span>
                     </div>
                   </div>
-                ))}
+                ))
+                )}
               </div>
             </div>
           ) : (
@@ -1330,12 +1340,10 @@ export function CustomerApp() {
             <div>
               <div style={{ fontSize: 15, fontWeight: 800 }}>Performance Analytics</div>
               <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                {liveAnalytics ? (liveAnalytics.dataSource === 'supabase_actual_snapshots' ? 'DATA SEBENAR SUPABASE' : 'TIADA DATA LANGSUNG (N/A)') : 'DEMO / SIMULATED SNAPSHOT'}
+                {liveAnalytics?.dataSource === 'supabase_actual_snapshots' ? 'DATA SEBENAR SUPABASE' : 'TIADA DATA LANGSUNG (N/A)'}
               </div>
             </div>
-            <span className={liveAnalytics ? 'badge-mint' : 'badge-amber'}>
-              {liveAnalytics ? 'LIVE DB' : 'DEMO'}
-            </span>
+            <span className="badge-mint">LIVE DB</span>
           </div>
 
           <div className="seg-bar seg-bar-3">

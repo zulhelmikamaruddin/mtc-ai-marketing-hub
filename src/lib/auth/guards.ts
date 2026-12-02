@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { createSupabaseAdminClient } from '@/lib/supabase/admin';
 import { PLAN_CATALOG, type PlanCode } from '@/lib/entitlements/plans';
 
 export interface AuthenticatedCustomer {
@@ -8,7 +9,8 @@ export interface AuthenticatedCustomer {
   workspaceId: string;
   workspaceCode: string;
   workspaceName: string;
-  subscriptionId: string;
+  subscriptionId: string | null;
+  subscriptionStatus: 'inactive' | 'trial' | 'active' | 'past_due' | 'cancelled' | 'expired';
   planCode: PlanCode;
 }
 
@@ -42,62 +44,64 @@ export async function requireCustomerSession(): Promise<
     };
   }
 
-  // Ensure profile exists (blank customer start)
-  const customerCode = `CUST-${user.id.slice(0, 6).toUpperCase()}`;
-  await supabase.from('profiles').upsert(
-    {
-      id: user.id,
-      customer_code: customerCode,
-      full_name: (user.user_metadata?.full_name as string) || '',
-      email: user.email || '',
-    },
-    { onConflict: 'id', ignoreDuplicates: true }
-  );
+  // Use server-only admin client strictly for idempotent initial bootstrap (profiles/workspace)
+  // AFTER user JWT is verified above; all downstream API queries remain user-scoped under RLS.
+  const bootstrapDb = createSupabaseAdminClient() ?? supabase;
 
-  // Ensure subscription exists (defaults to starter trial)
-  let { data: sub } = await supabase
+  // 1. Ensure profile exists (blank customer start)
+  const { data: existingProfile } = await supabase
+    .from('profiles')
+    .select('id')
+    .eq('id', user.id)
+    .maybeSingle();
+
+  if (!existingProfile) {
+    const customerCode = `CUST-${user.id.slice(0, 6).toUpperCase()}`;
+    const { error: profileErr } = await bootstrapDb.from('profiles').upsert(
+      {
+        id: user.id,
+        customer_code: customerCode,
+        full_name: (user.user_metadata?.full_name as string) || '',
+        email: user.email || '',
+      },
+      { onConflict: 'id', ignoreDuplicates: true }
+    );
+    if (profileErr) {
+      return {
+        ok: false,
+        response: NextResponse.json(
+          {
+            code: 'PROFILE_PROVISIONING_FAILED',
+            message: `Gagal menyediakan profil pelanggan (${profileErr.code || 'RLS_ERROR'}).`,
+          },
+          { status: 500 }
+        ),
+      };
+    }
+  }
+
+  // 2. Read actual subscription (NEVER silently assign fake paid Starter subscriptions)
+  const { data: sub } = await supabase
     .from('subscriptions')
     .select('id, plan_version_id, status, plan_versions(plan_code)')
     .eq('owner_id', user.id)
     .maybeSingle();
 
   let planCode: PlanCode = 'starter';
+  let subscriptionStatus: AuthenticatedCustomer['subscriptionStatus'] = 'inactive';
 
-  if (!sub) {
-    const { data: starterPlan } = await supabase
-      .from('plan_versions')
-      .select('id, plan_code')
-      .eq('plan_code', 'starter')
-      .eq('is_active', true)
-      .order('version', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (starterPlan) {
-      const periodEnd = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
-      const { data: insertedSub } = await supabase
-        .from('subscriptions')
-        .insert({
-          owner_id: user.id,
-          plan_version_id: starterPlan.id,
-          status: 'trial',
-          current_period_end: periodEnd,
-        })
-        .select('id, plan_version_id, status')
-        .single();
-
-      if (insertedSub) {
-        sub = { ...insertedSub, plan_versions: { plan_code: 'starter' } } as unknown as typeof sub;
-      }
-    }
-  } else {
+  if (sub) {
     const pv = sub.plan_versions as unknown as { plan_code?: PlanCode } | null;
     if (pv?.plan_code && pv.plan_code in PLAN_CATALOG) {
       planCode = pv.plan_code;
     }
+    const st = String(sub.status || 'inactive');
+    if (st === 'trial' || st === 'active' || st === 'past_due' || st === 'cancelled' || st === 'expired') {
+      subscriptionStatus = st;
+    }
   }
 
-  // Ensure at least one workspace exists; new customer brand profile starts 100% BLANK (0/14)
+  // 3. Ensure at least one workspace exists; new customer Brand Intelligence starts 100% BLANK (0/14)
   let { data: ws } = await supabase
     .from('workspaces')
     .select('id, workspace_code, name')
@@ -108,7 +112,7 @@ export async function requireCustomerSession(): Promise<
 
   if (!ws) {
     const wsCode = `WS-${user.id.slice(0, 6).toUpperCase()}`;
-    const { data: createdWs } = await supabase
+    const { data: createdWs, error: wsErr } = await bootstrapDb
       .from('workspaces')
       .insert({
         workspace_code: wsCode,
@@ -119,26 +123,27 @@ export async function requireCustomerSession(): Promise<
       .select('id, workspace_code, name')
       .single();
 
+    if (wsErr || !createdWs) {
+      return {
+        ok: false,
+        response: NextResponse.json(
+          {
+            code: 'WORKSPACE_INIT_FAILED',
+            message: `Gagal memulakan workspace pelanggan (${wsErr?.code || 'DB_ERROR'}).`,
+          },
+          { status: 500 }
+        ),
+      };
+    }
+
     ws = createdWs;
 
-    if (ws) {
-      await supabase.from('brand_profile_versions').insert({
-        workspace_id: ws.id,
-        version: 1,
-        completeness_units: 0,
-        is_current: true,
-      });
-    }
-  }
-
-  if (!ws || !sub) {
-    return {
-      ok: false,
-      response: NextResponse.json(
-        { code: 'WORKSPACE_INIT_FAILED', message: 'Gagal memulakan workspace pelanggan.' },
-        { status: 500 }
-      ),
-    };
+    await bootstrapDb.from('brand_profile_versions').insert({
+      workspace_id: ws.id,
+      version: 1,
+      completeness_units: 0,
+      is_current: true,
+    });
   }
 
   return {
@@ -150,7 +155,8 @@ export async function requireCustomerSession(): Promise<
       workspaceId: ws.id,
       workspaceCode: ws.workspace_code,
       workspaceName: ws.name,
-      subscriptionId: sub.id,
+      subscriptionId: sub ? sub.id : null,
+      subscriptionStatus,
       planCode,
     },
   };

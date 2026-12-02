@@ -35,6 +35,15 @@ export async function POST(request: NextRequest) {
   }
 
   const { supabase, data: customer } = session;
+  if (customer.subscriptionStatus !== 'active' && customer.subscriptionStatus !== 'trial') {
+    return NextResponse.json(
+      {
+        code: 'SUBSCRIPTION_INACTIVE',
+        message: 'Langganan anda belum diaktifkan. Sila pilih pelan & hantar rujukan pembayaran manual untuk pengesahan Super Admin.',
+      },
+      { status: 402 }
+    );
+  }
   const plan = PLAN_CATALOG[customer.planCode];
   const todayIso = new Date().toISOString().slice(0, 10);
   const reqId = parsed.data.requestId || `gen_${customer.workspaceId.slice(0, 8)}_${Date.now()}`;
