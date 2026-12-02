@@ -120,6 +120,7 @@ export function CustomerApp() {
   const [showProductForm, setShowProductForm] = useState(false);
   const [editingProductId, setEditingProductId] = useState<string | null>(null);
   const [uploadingProductImage, setUploadingProductImage] = useState(false);
+  const [productUploadError, setProductUploadError] = useState<string | null>(null);
   const [productDraft, setProductDraft] = useState<{
     name: string;
     category: string;
@@ -128,7 +129,13 @@ export function CustomerApp() {
     usp: string;
     url: string;
     imageUrl: string;
-    images: Array<{ storageKey: string; previewUrl: string }>;
+    images: Array<{
+      storageKey: string;
+      previewUrl: string;
+      status?: 'uploading' | 'uploaded' | 'error';
+      errorMsg?: string;
+      retryFile?: File;
+    }>;
   }>({
     name: '',
     category: '',
@@ -459,7 +466,8 @@ export function CustomerApp() {
         URL.revokeObjectURL(objUrl);
         const maxDim = 1600;
         const { width, height } = img;
-        if (width <= maxDim && height <= maxDim && file.size <= 1.5 * 1024 * 1024) {
+        // Keep small images untouched; compress large dimensions or files > 3 MB (Vercel 4.5 MB serverless limit)
+        if (width <= maxDim && height <= maxDim && file.size <= 3 * 1024 * 1024) {
           resolve(file);
           return;
         }
@@ -473,18 +481,18 @@ export function CustomerApp() {
           return;
         }
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const outType = file.type === 'image/png' ? 'image/png' : 'image/webp';
+        const outType = file.type === 'image/png' && file.size <= 2 * 1024 * 1024 ? 'image/png' : 'image/jpeg';
         canvas.toBlob(
           (blob) => {
-            if (!blob || blob.size >= file.size) {
+            if (!blob || (blob.size >= file.size && file.size <= 3.5 * 1024 * 1024)) {
               resolve(file);
               return;
             }
-            const ext = outType === 'image/png' ? 'png' : 'webp';
+            const ext = outType === 'image/png' ? 'png' : 'jpg';
             resolve(new File([blob], `product.${ext}`, { type: outType }));
           },
           outType,
-          0.85
+          0.82
         );
       };
       img.onerror = () => {
@@ -495,53 +503,119 @@ export function CustomerApp() {
     });
   }
 
-  async function handleUploadProductImages(files: FileList | null, replaceIndex?: number) {
-    if (!files || files.length === 0) return;
+  async function uploadSingleProductSlot(rawFile: File, slotIndex: number, previousStorageKey?: string) {
+    setProductUploadError(null);
+    const localPreview = URL.createObjectURL(rawFile);
+
+    // 1. Immediately display local preview with 'uploading' status
+    setProductDraft((prev) => {
+      const next = [...prev.images];
+      next[slotIndex] = {
+        storageKey: '',
+        previewUrl: localPreview,
+        status: 'uploading',
+        retryFile: rawFile,
+      };
+      return { ...prev, images: next.slice(0, 3) };
+    });
+
+    try {
+      const prepared = await compressImageIfOversized(rawFile);
+      if (prepared.size > 5 * 1024 * 1024) {
+        const msg = 'Saiz gambar melebihi had maksimum 5 MB.';
+        setProductUploadError(msg);
+        setProductDraft((prev) => {
+          const next = [...prev.images];
+          if (next[slotIndex]) next[slotIndex] = { ...next[slotIndex], status: 'error', errorMsg: msg };
+          return { ...prev, images: next };
+        });
+        notify(msg, 'error');
+        return false;
+      }
+
+      const fd = new FormData();
+      fd.append('file', prepared, prepared.name || 'product.jpg');
+      const res = await fetch('/api/brand-profile/product-images', { method: 'POST', body: fd });
+      const json = await res.json().catch(() => null);
+
+      if (!res.ok || !json?.ok || !json?.storageKey) {
+        const errMsg =
+          res.status === 413
+            ? 'Fail terlalu besar untuk pelayan (maks 4.5 MB selepas mampatan). Sila pilih gambar lebih kecil.'
+            : json?.message || `Gagal memuat naik gambar (HTTP ${res.status}).`;
+        setProductUploadError(errMsg);
+        setProductDraft((prev) => {
+          const next = [...prev.images];
+          if (next[slotIndex]) next[slotIndex] = { ...next[slotIndex], status: 'error', errorMsg: errMsg };
+          return { ...prev, images: next };
+        });
+        notify(errMsg, 'error');
+        return false;
+      }
+
+      // 2. Replace local preview with permanent storageKey & authorized Signed URL
+      setProductDraft((prev) => {
+        const next = [...prev.images];
+        next[slotIndex] = {
+          storageKey: String(json.storageKey),
+          previewUrl: String(json.previewUrl || localPreview),
+          status: 'uploaded',
+        };
+        return { ...prev, images: next };
+      });
+
+      if (previousStorageKey) {
+        fetch(`/api/brand-profile/product-images?storageKey=${encodeURIComponent(previousStorageKey)}`, {
+          method: 'DELETE',
+        }).catch(() => null);
+      }
+      return true;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Ralat rangkaian semasa memuat naik gambar.';
+      setProductUploadError(errMsg);
+      setProductDraft((prev) => {
+        const next = [...prev.images];
+        if (next[slotIndex]) next[slotIndex] = { ...next[slotIndex], status: 'error', errorMsg: errMsg };
+        return { ...prev, images: next };
+      });
+      notify(errMsg, 'error');
+      return false;
+    }
+  }
+
+  async function handleUploadProductImages(pickedFiles: File[], replaceIndex?: number) {
+    if (!pickedFiles || pickedFiles.length === 0) return;
     const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-    const current = [...productDraft.images];
-    const availableSlots = replaceIndex !== undefined ? 1 : Math.max(0, 3 - current.length);
+    const currentLen = productDraft.images.length;
+    const availableSlots = replaceIndex !== undefined ? 1 : Math.max(0, 3 - currentLen);
 
     if (availableSlots <= 0) {
       notify('Maksimum 3 gambar bagi setiap produk telah dicapai.', 'warning');
       return;
     }
 
-    const toProcess = Array.from(files).slice(0, availableSlots);
+    const toProcess = pickedFiles.slice(0, availableSlots);
     setUploadingProductImage(true);
+    let successCount = 0;
+
     try {
-      for (const rawFile of toProcess) {
+      for (let i = 0; i < toProcess.length; i++) {
+        const rawFile = toProcess[i];
         if (!allowed.includes(rawFile.type.toLowerCase())) {
-          notify('Hanya format JPG, JPEG, PNG dan WEBP dibenarkan.', 'error');
+          const msg = `Format ${rawFile.type || 'fail'} tidak disokong. Hanya JPG, JPEG, PNG dan WEBP dibenarkan.`;
+          setProductUploadError(msg);
+          notify(msg, 'error');
           continue;
         }
-        const prepared = await compressImageIfOversized(rawFile);
-        if (prepared.size > 5 * 1024 * 1024) {
-          notify('Saiz gambar melebihi had maksimum 5 MB.', 'error');
-          continue;
-        }
-
-        const fd = new FormData();
-        fd.append('file', prepared);
-        const res = await fetch('/api/brand-profile/product-images', { method: 'POST', body: fd });
-        const json = await res.json().catch(() => null);
-        if (!res.ok || !json?.ok) {
-          notify(json?.message || 'Gagal memuat naik gambar produk.', 'error');
-          continue;
-        }
-
-        const uploaded = { storageKey: String(json.storageKey), previewUrl: String(json.previewUrl || '') };
-        if (replaceIndex !== undefined && current[replaceIndex]) {
-          const oldKey = current[replaceIndex].storageKey;
-          current[replaceIndex] = uploaded;
-          fetch(`/api/brand-profile/product-images?storageKey=${encodeURIComponent(oldKey)}`, { method: 'DELETE' }).catch(() => null);
-        } else if (current.length < 3) {
-          current.push(uploaded);
-        }
+        const targetIndex = replaceIndex !== undefined ? replaceIndex : currentLen + i;
+        const prevKey = replaceIndex !== undefined ? productDraft.images[replaceIndex]?.storageKey : undefined;
+        const ok = await uploadSingleProductSlot(rawFile, targetIndex, prevKey);
+        if (ok) successCount++;
       }
-      setProductDraft((d) => ({ ...d, images: current }));
-      notify('Gambar produk berjaya dimuat naik ke storan peribadi (0 kredit AI ditolak).');
-    } catch {
-      notify('Ralat rangkaian semasa memuat naik gambar produk.', 'error');
+
+      if (successCount > 0) {
+        notify(`${successCount} gambar produk berjaya dimuat naik ke storan peribadi (0 kredit AI ditolak).`);
+      }
     } finally {
       setUploadingProductImage(false);
     }
@@ -551,20 +625,24 @@ export function CustomerApp() {
     const target = productDraft.images[index];
     if (!target) return;
     setProductDraft((d) => ({ ...d, images: d.images.filter((_, idx) => idx !== index) }));
-    fetch(`/api/brand-profile/product-images?storageKey=${encodeURIComponent(target.storageKey)}`, {
-      method: 'DELETE',
-    }).catch(() => null);
+    if (target.storageKey) {
+      fetch(`/api/brand-profile/product-images?storageKey=${encodeURIComponent(target.storageKey)}`, {
+        method: 'DELETE',
+      }).catch(() => null);
+    }
     notify('Gambar produk dipadam.');
   }
 
   function startAddProduct() {
     setEditingProductId(null);
+    setProductUploadError(null);
     setProductDraft({ name: '', category: '', description: '', price: '', usp: '', url: '', imageUrl: '', images: [] });
     setShowProductForm(true);
   }
 
   function startEditProduct(p: (typeof activeBrand.products)[number]) {
     setEditingProductId(p.id);
+    setProductUploadError(null);
     setProductDraft({
       name: p.name || '',
       category: p.category || p.promoOffer || '',
@@ -573,16 +651,28 @@ export function CustomerApp() {
       usp: p.usp || '',
       url: p.url || '',
       imageUrl: p.imageUrl || '',
-      images: Array.isArray(p.images) ? p.images : [],
+      images: Array.isArray(p.images) ? p.images.map((img) => ({ ...img, status: 'uploaded' as const })) : [],
     });
     setShowProductForm(true);
   }
 
   async function handleSaveProductDraft() {
+    if (productDraft.images.some((img) => img.status === 'uploading')) {
+      notify('Sila tunggu muat naik gambar selesai sebelum menyimpan produk.', 'warning');
+      return;
+    }
+    if (productDraft.images.some((img) => img.status === 'error')) {
+      notify('Terdapat gambar gagal dimuat naik. Sila Cuba Semula atau padam slot ralat terlebih dahulu.', 'error');
+      return;
+    }
     if (!productDraft.name.trim() || !productDraft.description.trim() || !productDraft.usp.trim()) {
       notify('Sila lengkapkan Nama Produk, Penerangan Produk dan Keunikan Produk (USP).', 'warning');
       return;
     }
+    const persistedImages = productDraft.images
+      .filter((img) => Boolean(img.storageKey))
+      .map((img) => ({ storageKey: img.storageKey, previewUrl: img.previewUrl }))
+      .slice(0, 3);
     const nextItem = {
       id: editingProductId || `prod-${Date.now()}`,
       name: productDraft.name.trim(),
@@ -593,7 +683,7 @@ export function CustomerApp() {
       promoOffer: productDraft.category.trim(),
       url: productDraft.url.trim(),
       imageUrl: productDraft.imageUrl.trim(),
-      images: productDraft.images.slice(0, 3),
+      images: persistedImages,
     };
     const nextProducts = editingProductId
       ? activeBrand.products.map((p) => (p.id === editingProductId ? nextItem : p))
@@ -605,6 +695,7 @@ export function CustomerApp() {
     if (ok) {
       setShowProductForm(false);
       setEditingProductId(null);
+      setProductUploadError(null);
       setProductDraft({ name: '', category: '', description: '', price: '', usp: '', url: '', imageUrl: '', images: [] });
     }
   }
@@ -1973,12 +2064,19 @@ export function CustomerApp() {
                                   disabled={uploadingProductImage || productDraft.images.length >= 3}
                                   style={{ display: 'none' }}
                                   onChange={(e) => {
-                                    handleUploadProductImages(e.target.files);
+                                    const picked = e.target.files ? Array.from(e.target.files) : [];
                                     e.target.value = '';
+                                    handleUploadProductImages(picked);
                                   }}
                                 />
                               </label>
                             </div>
+
+                            {productUploadError && (
+                              <div style={{ fontSize: 10, color: '#FDA4AF', background: 'rgba(255,66,108,0.12)', border: '1px solid rgba(255,66,108,0.4)', borderRadius: 10, padding: '8px 10px' }}>
+                                ⚠️ {productUploadError}
+                              </div>
+                            )}
 
                             <div className="grid-3" style={{ gap: 8 }}>
                               {[0, 1, 2].map((slotIdx) => {
@@ -1987,7 +2085,7 @@ export function CustomerApp() {
                                   <div
                                     key={slotIdx}
                                     style={{
-                                      border: '1px solid var(--border-subtle)',
+                                      border: img?.status === 'error' ? '1px solid rgba(255,66,108,0.65)' : '1px solid var(--border-subtle)',
                                       borderRadius: 12,
                                       minHeight: 84,
                                       position: 'relative',
@@ -2004,31 +2102,54 @@ export function CustomerApp() {
                                         <img
                                           src={img.previewUrl}
                                           alt={`Gambar ${slotIdx + 1}`}
-                                          style={{ width: '100%', height: 84, objectFit: 'cover' }}
+                                          style={{ width: '100%', height: 84, objectFit: 'cover', opacity: img.status === 'uploading' ? 0.55 : 1 }}
                                         />
+                                        {img.status === 'uploading' && (
+                                          <div style={{ position: 'absolute', top: 4, left: 4, right: 4, background: 'rgba(8,11,18,0.85)', color: 'var(--cyan)', fontSize: 9, fontWeight: 800, padding: '2px 4px', borderRadius: 6, textAlign: 'center' }}>
+                                            ⏳ Muat naik...
+                                          </div>
+                                        )}
+                                        {img.status === 'uploaded' && (
+                                          <div style={{ position: 'absolute', top: 4, left: 4, background: 'rgba(0,239,165,0.9)', color: '#051412', fontSize: 8, fontWeight: 900, padding: '1px 5px', borderRadius: 6 }}>
+                                            ✓ OK
+                                          </div>
+                                        )}
                                         <div style={{ position: 'absolute', bottom: 4, left: 4, right: 4, display: 'flex', justifyContent: 'space-between', gap: 4 }}>
-                                          <label
-                                            style={{
-                                              background: 'rgba(8,11,18,0.82)',
-                                              color: '#E2E8F0',
-                                              fontSize: 9,
-                                              fontWeight: 700,
-                                              padding: '2px 6px',
-                                              borderRadius: 6,
-                                              cursor: 'pointer',
-                                            }}
-                                          >
-                                            Ganti
-                                            <input
-                                              type="file"
-                                              accept="image/jpeg,image/png,image/webp"
-                                              style={{ display: 'none' }}
-                                              onChange={(e) => {
-                                                handleUploadProductImages(e.target.files, slotIdx);
-                                                e.target.value = '';
+                                          {img.status === 'error' && img.retryFile ? (
+                                            <button
+                                              type="button"
+                                              style={{ background: 'rgba(245,158,11,0.95)', color: '#051412', fontSize: 9, fontWeight: 800, padding: '2px 6px', borderRadius: 6 }}
+                                              onClick={() => {
+                                                if (img.retryFile) uploadSingleProductSlot(img.retryFile, slotIdx);
                                               }}
-                                            />
-                                          </label>
+                                            >
+                                              Ulang
+                                            </button>
+                                          ) : (
+                                            <label
+                                              style={{
+                                                background: 'rgba(8,11,18,0.82)',
+                                                color: '#E2E8F0',
+                                                fontSize: 9,
+                                                fontWeight: 700,
+                                                padding: '2px 6px',
+                                                borderRadius: 6,
+                                                cursor: 'pointer',
+                                              }}
+                                            >
+                                              Ganti
+                                              <input
+                                                type="file"
+                                                accept="image/jpeg,image/png,image/webp"
+                                                style={{ display: 'none' }}
+                                                onChange={(e) => {
+                                                  const picked = e.target.files ? Array.from(e.target.files) : [];
+                                                  e.target.value = '';
+                                                  handleUploadProductImages(picked, slotIdx);
+                                                }}
+                                              />
+                                            </label>
+                                          )}
                                           <button
                                             type="button"
                                             style={{
@@ -2055,8 +2176,9 @@ export function CustomerApp() {
                                           disabled={uploadingProductImage}
                                           style={{ display: 'none' }}
                                           onChange={(e) => {
-                                            handleUploadProductImages(e.target.files);
+                                            const picked = e.target.files ? Array.from(e.target.files) : [];
                                             e.target.value = '';
+                                            handleUploadProductImages(picked);
                                           }}
                                         />
                                       </label>

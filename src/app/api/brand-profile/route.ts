@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import { requireCustomerSession } from '@/lib/auth/guards';
+import { createSupabaseAdminClient } from '@/lib/supabase/admin';
 import { calculateBrandCompleteness, type BrandProfileInput, type ProductImageRef } from '@/lib/entitlements/plans';
 import {
   isWorkspaceProductStorageKey,
@@ -87,6 +88,7 @@ export async function GET() {
       .eq('is_active', true),
   ]);
 
+  const storageClient = createSupabaseAdminClient() ?? supabase;
   const resolvedProducts = await Promise.all(
     (productsRows || []).map(async (p) => {
       const rawKeys = parseStoredProductImageKeys(p.image_storage_key);
@@ -95,7 +97,7 @@ export async function GET() {
 
       const signedImages: ProductImageRef[] = await Promise.all(
         uploadedKeys.slice(0, MAX_PRODUCT_IMAGES).map(async (storageKey) => {
-          const { data: signed } = await supabase.storage
+          const { data: signed } = await storageClient.storage
             .from('brand-media')
             .createSignedUrl(storageKey, 3600);
           return { storageKey, previewUrl: signed?.signedUrl || '' };
@@ -316,7 +318,8 @@ export async function PUT(request: NextRequest) {
   // Safely clean up any previously linked private product images removed from all products
   const orphanKeys = Array.from(previousKeys).filter((k) => !retainedKeys.has(k));
   if (orphanKeys.length > 0) {
-    await supabase.storage.from('brand-media').remove(orphanKeys);
+    const storageClient = createSupabaseAdminClient() ?? supabase;
+    await storageClient.storage.from('brand-media').remove(orphanKeys);
     await supabase
       .from('brand_assets')
       .delete()
